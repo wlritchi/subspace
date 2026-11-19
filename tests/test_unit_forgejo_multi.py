@@ -380,7 +380,7 @@ class TestServerHandlersInstance:
 
         async def scenario():
             ws = _FakeWS()
-            conn = server.Connection(ws, "default", "master")
+            conn = server.Connection(ws, "default", "master", "")
             conn.session_key = "default/sidA"
             server.CONNECTIONS["default/sidA"] = [conn]
             await server._handle_subscribe(
@@ -425,7 +425,7 @@ class TestServerHandlersInstance:
 
         async def scenario():
             ws = _FakeWS()
-            conn = server.Connection(ws, "default", "master")
+            conn = server.Connection(ws, "default", "master", "")
             conn.session_key = "default/sidA"
             await server._handle_subscribe(
                 ws,
@@ -479,7 +479,7 @@ class TestServerHandlersInstance:
 
         async def scenario():
             ws = _FakeWS()
-            conn = server.Connection(ws, "default", "master")
+            conn = server.Connection(ws, "default", "master", "")
             conn.session_key = "default/sidA"
             await server._handle_list_pr_subscriptions(
                 ws,
@@ -543,7 +543,7 @@ class TestAuthErrorNaming:
         async def scenario():
             import asyncio
 
-            conn = server.Connection(_FakeWS(), "default", "master")
+            conn = server.Connection(_FakeWS(), "default", "master", "")
             conn.session_key = "default/sidA"
             server.CONNECTIONS["default/sidA"] = [conn]
             loop_task = asyncio.ensure_future(server._tracker_loop(t))

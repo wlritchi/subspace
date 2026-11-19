@@ -1347,7 +1347,7 @@ def test_truncation_notice_delivered_once_then_ack_resets(
 
     async def scenario():
         ws = _FakeWS()
-        conn = server.Connection(ws, "default", "master")
+        conn = server.Connection(ws, "default", "master", "")
         conn.session_key = sid
         task = asyncio.create_task(server._dispatch_loop(conn))
         for _ in range(200):  # let one delivery pass run, then it blocks on its wake
@@ -1553,7 +1553,7 @@ class TestRefresh:
 
         tracker.poll_once = poll_once
         ws = _FakeWS()
-        conn = server.Connection(ws, "default", "master")
+        conn = server.Connection(ws, "default", "master", "")
         conn.session_key = sid
         monkeypatch.setitem(server.TRACKERS, tracker.storage_key, tracker)
         monkeypatch.setitem(server.CONNECTIONS, sid, [conn])

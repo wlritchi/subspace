@@ -7,6 +7,10 @@
 Prints the token once, to stdout, and the TOML block for the accounts file, with
 the hash of the secret, to stderr. The server keeps only the hash, so store the
 token now. Add the block under the account's [[account]] table.
+
+The hash can also go into a file, for secret_sha256_file: write the
+secret_sha256 value to the file, and set secret_sha256_file to the file's
+absolute path instead of secret_sha256.
 """
 
 # /// script
@@ -27,7 +31,12 @@ import accounts  # noqa: E402
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Make a credential for an account in the subspace accounts file."
+        description="Make a credential for an account in the subspace accounts file.",
+        epilog=(
+            "The hash can also go into a file, for secret_sha256_file: write the "
+            "secret_sha256 value to the file, and set secret_sha256_file to the "
+            "file's absolute path instead of secret_sha256."
+        ),
     )
     parser.add_argument("account", help="the account id, for example ci")
     parser.add_argument(

@@ -62,7 +62,7 @@ from pathlib import Path
 
 import httpx
 import subspace_protocol as proto
-from websockets.asyncio.server import serve
+from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -102,6 +102,9 @@ MAX_TOPIC_CHARS = 200
 MAX_REOPEN_CHARS = 200
 # How often to check the accounts file for changes and credentials for expiry.
 ACCOUNTS_CHECK_SECONDS = 5.0
+# A connect starts an accounts check only if the last check ended at least this
+# long ago, so that a stream of connects cannot read the hash files in a loop.
+CONNECT_CHECK_MIN_SECONDS = 1.0
 # How long a memberless+silent message topic (channel or DM) is kept before the
 # reaper deletes it, and how many recent messages a join reply renders as scrollback.
 CHANNEL_TTL_DEFAULT_SECONDS = 86400.0
@@ -426,10 +429,19 @@ def _build_callback_notification(
 
 
 class Connection:
-    def __init__(self, websocket, account_id: str, credential_id: str) -> None:
-        self.ws = websocket
+    def __init__(
+        self,
+        websocket: ServerConnection,
+        account_id: str,
+        credential_id: str,
+        secret_sha256: str,
+    ) -> None:
+        self.ws: ServerConnection = websocket
         self.account_id: str = account_id
         self.credential_id: str = credential_id
+        # The hash that the connection authenticated with, so that a new hash
+        # for the same credential id closes the connection.
+        self.secret_sha256: str = secret_sha256
         # The session key this connection is attached to, or None.
         self.session_key: str | None = None
         # The session id as the client sent it in register, for example
@@ -814,9 +826,17 @@ _FRAME_PERMISSIONS: dict[str, str] = {
 async def _handle(websocket) -> None:
     # Authenticate once, at connect. The account and the credential stay with the
     # connection. _credential_check_loop closes it if the credential goes away.
-    if ACCOUNTS.reload_if_changed():
-        _enforce_scopes()
     provided = websocket.request.headers.get(proto.AUTH_HEADER) or ""
+    # Reject a token of no valid form before the check, so that such a client
+    # cannot make the server read the hash files.
+    if not ACCOUNTS.well_formed(provided):
+        await websocket.close(code=proto.UNAUTHORIZED_CLOSE_CODE, reason="unauthorized")
+        return
+    # The check reads the hash files in worker threads, so a slow file delays
+    # only the clients that connect now.
+    if ACCOUNTS.check_due(CONNECT_CHECK_MIN_SECONDS) and await ACCOUNTS.check():
+        _enforce_scopes()
+        await _close_invalid_connections()
     auth = ACCOUNTS.authenticate(provided, time.time())
     if auth is None:
         await websocket.close(code=proto.UNAUTHORIZED_CLOSE_CODE, reason="unauthorized")
@@ -2714,8 +2734,8 @@ def _reap_expired_sessions(now: float) -> list[str]:
 
 
 async def _credential_check_loop() -> None:
-    """Reload the accounts file when it changes, and close every connection whose
-    credential or account is no longer valid."""
+    """Load the accounts again when the accounts file or a hash file changes,
+    and close every connection whose credential or account is no longer valid."""
     while True:
         await asyncio.sleep(_accounts_check_seconds())
         try:
@@ -2725,14 +2745,21 @@ async def _credential_check_loop() -> None:
 
 
 async def _check_credentials() -> None:
-    if ACCOUNTS.reload_if_changed():
+    if await ACCOUNTS.check():
         _enforce_scopes()
         for topic in TOPICS.values():
             _wake_topic_members(topic)
+    # Each time, also with no change: a credential can expire.
+    await _close_invalid_connections()
+
+
+async def _close_invalid_connections() -> None:
+    """Close each connection whose account or credential is no longer valid,
+    or whose credential now has a different hash."""
     now = time.time()
     for conn in list(ALL_CONNECTIONS):
         if ACCOUNTS.get(conn.account_id) is None or not ACCOUNTS.credential_valid(
-            conn.account_id, conn.credential_id, now
+            conn.account_id, conn.credential_id, conn.secret_sha256, now
         ):
             await conn.ws.close(
                 code=proto.UNAUTHORIZED_CLOSE_CODE, reason="credential revoked"

@@ -120,8 +120,8 @@ pr_subscriptions = 0
 callbacks = 0
 
 [[account.credential]]
-id = "k3j9x2m4p7qa"
-secret_sha256 = "…"
+id = "k3j2x2m4p7qa"
+secret_sha256 = "…"              # or secret_sha256_file = "/etc/subspace-keys/ci"
 expires_at = 2027-01-01T00:00:00Z  # optional
 
 [[account.webhook]]              # optional; see "Webhook wake-up"
@@ -143,6 +143,10 @@ account gets messaging in the channels it lists, and nothing else.
 
 A script, `scripts/new-credential.py`, makes an id and secret, prints the
 token once, and prints the TOML block with the hash.
+
+A credential can take its hash from a file with `secret_sha256_file`, so that
+a provisioner can write the hash and the accounts file can stay static. See
+[2026-11-19-credential-hash-files.md](2026-11-19-credential-hash-files.md).
 
 To revoke a credential, remove its block. On reload, the core closes every
 live connection that uses a removed or expired credential, with code 1008. To

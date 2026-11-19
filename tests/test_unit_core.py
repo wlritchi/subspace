@@ -257,7 +257,7 @@ def test_topic_truncation_delivered_once_until_ack_and_persisted(
     monkeypatch.setattr(
         server, "_scope", lambda _: accounts.Account(id="bots", channels=None)
     )
-    conn = server.Connection(None, "bots", "credential")
+    conn = server.Connection(None, "bots", "credential", "")
     conn.session_key = key
     sent = []
 
@@ -273,7 +273,7 @@ def test_topic_truncation_delivered_once_until_ack_and_persisted(
     asyncio.run(server._deliver_messages(conn, key))
     assert len(sent) == 2
     # Reconnect without acknowledging: the persisted loss is replayed.
-    conn = server.Connection(None, "bots", "credential")
+    conn = server.Connection(None, "bots", "credential", "")
     conn.session_key = key
     server._handle_ack(conn, {"id": sent[0]["id"]})
     server._handle_ack(conn, {"id": "trunc:msg:chan:room"})
@@ -315,7 +315,7 @@ def test_notify_carries_registered_session_id(server, monkeypatch):
             self.frames.append(json.loads(raw))
 
     ws = Ws()
-    conn = server.Connection(ws, "bots", "credential")
+    conn = server.Connection(ws, "bots", "credential", "")
     conn.session_key = "bots/s2"
     conn.session_id = "@runner"
     monkeypatch.setattr(server, "CONNECTIONS", {"bots/s2": [conn]})
@@ -344,7 +344,7 @@ def test_pass_stops_when_connection_changes_session(server, tmp_path, monkeypatc
     monkeypatch.setattr(
         server, "_scope", lambda _: accounts.Account(id="bots", channels=None)
     )
-    conn = server.Connection(None, "bots", "credential")
+    conn = server.Connection(None, "bots", "credential", "")
     conn.session_key = old
     sent: list[tuple[str, str, bool]] = []
 

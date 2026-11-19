@@ -159,8 +159,8 @@ pr_subscriptions = 0             # for each session
 callbacks = 0                    # for each session
 
 [[account.credential]]
-id = "k3j9x2m4p7qa"
-secret_sha256 = "…"
+id = "k3j2x2m4p7qa"
+secret_sha256 = "…"              # or secret_sha256_file = "/etc/subspace-keys/ci"
 expires_at = 2027-01-01T00:00:00Z  # optional
 
 [[account.webhook]]              # optional: wake the agent with this handle
@@ -177,6 +177,26 @@ file when it changes. When a credential is removed or expires, the server closes
 its connections. A file that is not valid stops the server at startup. At a later
 reload, the server logs the error and accepts only the master token until the
 file is fixed, so that a broken edit cannot keep a revoked credential valid.
+
+A credential can take its hash from a file: set `secret_sha256_file` to an
+absolute path instead of `secret_sha256`. Use this when a provisioner writes
+the credentials and the accounts file stays static. The file holds the same
+value as `secret_sha256`: 64 lowercase hex digits, with optional white space
+around them, in at most 1024 bytes. Two credentials cannot use the same file.
+The server reads each hash file at each check of the accounts file, and a new
+hash takes effect without a restart. A check runs every
+`SUBSPACE_ACCOUNTS_CHECK_SECONDS`, and when a client connects with a token of a
+valid form, but at most once a second for connects: a connect less than 1
+second after the last check uses the result of that check. If the file is missing, cannot be read in 5
+seconds, is not a regular file, or does not hold a valid hash, the server
+disables only that credential: no token matches it, and the account and its
+other credentials still work. The server logs one line for each disabled
+credential, with the account, the credential id, the path, and the reason, but
+not the file's content. When the hash of a credential changes, by either key,
+the server closes the connections that used the old secret. Mount a Kubernetes
+Secret that holds a hash file as a volume, not with `subPath`: with `subPath`,
+a changed Secret does not reach the file. See
+`docs/specs/2026-11-19-credential-hash-files.md`.
 
 The `pr` permission gives access to every repository that the server's GitHub
 and Forgejo tokens can see. Do not give it to an account that you do not trust

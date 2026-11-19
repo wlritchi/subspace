@@ -57,7 +57,7 @@ old sessions open.
 
 ```toml
 [[account.credential]]
-id = "k3j9x2m4p7qa"
+id = "k3j2x2m4p7qa"
 secret_sha256_file = "/etc/subspace-keys/credential-sha256-ci"
 expires_at = 2027-01-01T00:00:00Z  # optional
 ```

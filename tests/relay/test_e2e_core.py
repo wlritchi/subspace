@@ -5,6 +5,7 @@ callback path, reconnection, a refused token, and a server restart.
 These spawn the real server and relay with `uv run` and drive the relay with a
 raw MCP client over stdio."""
 
+import hashlib
 import time
 from pathlib import Path
 
@@ -109,6 +110,34 @@ def test_connects_with_each_credential_setup(tmp_path: Path, credentials: str) -
                 await h.mcp_handshake(read, write)
                 request_id = await _wait_connected(read, write, 2)
                 await _schedule_and_receive(read, write, request_id, "sid-A")
+
+        anyio.run(scenario)
+
+
+def test_connects_with_hash_from_file(tmp_path: Path) -> None:
+    """The relay connects with a token whose hash is only in a hash file."""
+    credential_id, secret = "abcdefghijk2", "s" * 43
+    hash_file = tmp_path / "keys" / "ci.sha256"
+    hash_file.parent.mkdir()
+    hash_file.write_text(hashlib.sha256(secret.encode()).hexdigest() + "\n")
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "accounts.toml").write_text(
+        '[[account]]\nid = "ci"\n[[account.credential]]\n'
+        f'id = "{credential_id}"\nsecret_sha256_file = "{hash_file}"\n'
+    )
+    with h.core(tmp_path) as stack:
+        env = stack.push_env("sid-A")
+        env["SUBSPACE_TOKEN"] = f"ssp_{credential_id}_{secret}"
+
+        async def scenario() -> None:
+            async with h.stdio_client(h.relay_params(env)) as (read, write):
+                await h.mcp_handshake(read, write)
+                request_id = await _wait_connected(read, write, 2)
+                text, _ = await h.mcp_call(
+                    read, write, request_id, "register_agent", {"name": "filed"}
+                )
+                assert "filed" in text and "refused" not in text
 
         anyio.run(scenario)
 

@@ -460,6 +460,57 @@ def test_revocation_closes_connection(tmp_path: Path) -> None:
         asyncio.run(scenario(server))
 
 
+def test_hash_file_credential(tmp_path: Path) -> None:
+    hash_file = tmp_path / "keys" / "ci.sha256"
+    hash_file.parent.mkdir()
+    _token, credential_id, _digest = accounts.new_token()
+    old, new = (f"ssp_{credential_id}_{c * 43}" for c in "on")
+    (tmp_path / "accounts.toml").write_text(
+        '[[account]]\nid = "ci"\n[[account.credential]]\n'
+        f'id = "{credential_id}"\nsecret_sha256_file = "{hash_file}"\n'
+    )
+
+    async def refused(port: int, token: str) -> None:
+        client = await Client.open(port, token)
+        with pytest.raises(ConnectionClosed) as info:
+            await client.request({"type": proto.WHOAMI})
+        assert info.value.rcvd is not None
+        assert info.value.rcvd.code == proto.UNAUTHORIZED_CLOSE_CODE
+
+    async def scenario(port: int) -> None:
+        # The hash file is missing: the server starts, and the token fails.
+        await refused(port, old)
+        hash_file.write_text(accounts.hash_secret(old.rsplit("_", 1)[1]) + "\n")
+        # A check reads the new file within the check interval.
+        for _ in range(50):
+            client = await Client.open(port, old)
+            try:
+                reply = await client.request({"type": proto.WHOAMI})
+                break
+            except ConnectionClosed:
+                await asyncio.sleep(0.1)
+        assert reply["account"] == "ci"
+        hash_file.write_text(accounts.hash_secret(new.rsplit("_", 1)[1]) + "\n")
+        with pytest.raises(ConnectionClosed) as info:
+            for _ in range(50):
+                await client.request({"type": proto.WHOAMI})
+                await asyncio.sleep(0.1)
+        assert info.value.rcvd is not None
+        assert info.value.rcvd.code == proto.UNAUTHORIZED_CLOSE_CODE
+        await refused(port, old)
+        client = await Client.open(port, new)
+        reply = await client.request({"type": proto.WHOAMI})
+        assert reply["account"] == "ci"
+        await client.close()
+
+    port = free_port()
+    env = server_env(port, tmp_path)
+    env["SUBSPACE_TOKEN"] = MASTER
+    env["SUBSPACE_ACCOUNTS_CHECK_SECONDS"] = "0.2"
+    with server_process(env):
+        asyncio.run(scenario(port))
+
+
 def test_old_data_dir_is_migrated(tmp_path: Path) -> None:
     _old_data_dir(tmp_path)
 
