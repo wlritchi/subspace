@@ -46,8 +46,8 @@ hostile network and, sometimes, a compromised or prompt-injected remote agent.
 
 - Scope is enforced in the core, not only in the gateway.
 - Credentials are in a TOML file that the core reloads.
-- Repository access for PR tools is an allowlist. Its design waits until the
-  identity spec is settled; see [Open questions](#open-questions).
+- Repository access for PR tools is an allowlist on the account. Sessions are
+  not a unit of permission: every session in an account has the same access.
 - The public hostname is not decided, and is not recorded in this repository.
 
 ## Architecture
@@ -167,7 +167,8 @@ credential valid.
 
 PR tools use the server's GitHub and Forgejo tokens, so without a repository
 allowlist, a remote agent could read any private repository that those tokens
-can see. The allowlist design is an open question.
+can see. The allowlist is set on the account, like the other permissions; a
+session cannot have more or less access than its account.
 
 ### Channel patterns
 
@@ -547,8 +548,8 @@ Phases 1–4 are implemented (docs/plans/2026-10-10-remote-agents.md).
 
 ## Open questions
 
-1. **Repository allowlist for PR tools.** Where it attaches (account,
-   session, or both), and the initial configuration: existing sessions in the
-   default account keep access, and new sessions get none.
+1. **Repository allowlist for PR tools.** The allowlist's format, and the
+   initial configuration (the default account keeps access to every
+   repository).
 2. **DMs across accounts.** Should an account be able to turn off DMs from
    other accounts, or DMs to them?
