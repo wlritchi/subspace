@@ -294,3 +294,50 @@ def test_scheduler_delete_ignores_ids_it_did_not_make(
     assert victim.exists()
     scheduler.delete("ci/x", callback_id)
     assert scheduler.pending("ci/x") == []
+
+
+# --------------------------------------------------------------------------- #
+# DM recipients: session:<id>@<account>
+# --------------------------------------------------------------------------- #
+
+_KNOWN = {"owner", "default", "ci"}
+_GRANT = frozenset({"default"})
+
+
+@pytest.mark.parametrize(
+    ("ref", "granted", "key"),
+    [
+        ("reviewer", _GRANT, None),
+        ("session:abc", _GRANT, "owner/abc"),
+        ("session:abc", frozenset(), "owner/abc"),
+        ("session:abc@default", _GRANT, "default/abc"),
+        # The caller's own account, with or without a grant.
+        ("session:abc@owner", frozenset(), "owner/abc"),
+        # The split is at the last "@".
+        ("session:a@b@default", _GRANT, "default/a@b"),
+        ("session:a@default@owner", _GRANT, "owner/a@default"),
+        # Not a known account: the whole text is an id in the caller's account.
+        ("session:abc@nope", _GRANT, "owner/abc@nope"),
+        ("session:abc@", _GRANT, "owner/abc@"),
+        ("session:@default", _GRANT, "owner/@default"),
+    ],
+)
+def test_parse_dm_session_ref(ref: str, granted: frozenset[str], key: str) -> None:
+    assert s.parse_dm_session_ref(ref, "owner", granted, _KNOWN) == key
+
+
+@pytest.mark.parametrize(
+    ("ref", "granted"),
+    [
+        ("session:abc@default", frozenset()),
+        ("session:abc@ci", _GRANT),
+    ],
+)
+def test_parse_dm_session_ref_forbidden(ref: str, granted: frozenset[str]) -> None:
+    with pytest.raises(s.ForbiddenAccount, match="forbidden: session_accounts"):
+        s.parse_dm_session_ref(ref, "owner", granted, _KNOWN)
+
+
+def test_parse_dm_session_ref_bad_id() -> None:
+    with pytest.raises(s.InvalidSessionId):
+        s.parse_dm_session_ref("session:a b@default", "owner", _GRANT, _KNOWN)

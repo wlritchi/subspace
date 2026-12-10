@@ -36,10 +36,10 @@ class Server:
 
 
 def _accounts_file(data_dir: Path) -> dict[str, str]:
-    """Write an accounts file with two accounts. Returns account id -> token."""
+    """Write an accounts file with three accounts. Returns account id -> token."""
     tokens: dict[str, str] = {}
     blocks: dict[str, str] = {}
-    for account in ("ci", "burst"):
+    for account in ("ci", "burst", "owner"):
         token, credential_id, digest = accounts.new_token()
         tokens[account] = token
         blocks[account] = (
@@ -63,6 +63,13 @@ sessions = 2
 posts_per_minute = 3
 
 {blocks["burst"]}
+
+[[account]]
+id = "owner"
+permissions = ["messaging"]
+session_accounts = ["default"]
+
+{blocks["owner"]}
 """
     )
     return tokens
@@ -202,6 +209,90 @@ def test_dm_by_session_id(srv: Server) -> None:
         reply = await alice.request({"type": proto.DM, "to": ["session:"], "body": "x"})
         assert reply["error"] == "unknown agent 'session:'"
         for client in (alice, plain, later, bot):
+            await client.close()
+
+    asyncio.run(scenario())
+
+
+def test_dm_by_session_id_across_accounts(srv: Server) -> None:
+    async def scenario() -> None:
+        alice = await _agent(srv, "xs-a1", "xs-alice")
+        plain = await srv.local()
+        await plain.register("xs-p1")  # no handle
+        phone = await srv.remote("owner")
+        await phone.register("xs-phone")  # no handle
+        reply = await phone.request({"type": proto.WHOAMI})
+        assert reply["session_accounts"] == ["default"]
+
+        # By id, to a session with a handle: the sender sees the handle.
+        reply = await phone.request(
+            {"type": proto.DM, "to": ["session:xs-a1@default"], "body": "hello"}
+        )
+        assert reply["type"] == proto.POSTED, reply
+        assert reply["to"] == ["xs-alice@default"]
+        assert reply["context"] == "dm:session:xs-phone@owner,xs-alice@default"
+        frame = await alice.notify_of_kind("message")
+        assert frame["meta"]["from"] == "(unnamed@owner)"
+        assert frame["meta"]["account"] == "owner"
+        assert "session" not in frame["meta"]
+        assert "[dm] (unnamed@owner): hello (→ you)" in frame["content"]
+
+        # To a session with no handle: the sender sees the id form, in the
+        # reply and in message_status.
+        reply = await phone.request(
+            {"type": proto.DM, "to": ["session:xs-p1@default"], "body": "ping"}
+        )
+        assert reply["to"] == ["session:xs-p1@default"]
+        assert reply["context"] == "dm:session:xs-p1@default,session:xs-phone@owner"
+        frame = await plain.notify_of_kind("message")
+        assert frame["meta"]["account"] == "owner"
+        status = await phone.request(
+            {"type": proto.MESSAGE_STATUS, "target": f"#{reply['ordinal']}"}
+        )
+        assert status["id"] == reply["id"]
+        assert status["delivered"] + status["pending"] == ["session:xs-p1@default"]
+        # The caller's own account in the id form is the same as a bare id.
+        reply = await phone.request(
+            {"type": proto.DM, "to": ["session:xs-phone2@owner"], "body": "x"}
+        )
+        assert reply["to"] == ["session:xs-phone2"]
+
+        # A session id that the server has not seen gets a record in the
+        # target account, and the message when it connects.
+        reply = await phone.request(
+            {"type": proto.DM, "to": ["session:xs-new1@default"], "body": "later"}
+        )
+        assert reply["type"] == proto.POSTED, reply
+        later = await srv.local()
+        await later.register("xs-new1")
+        frame = await later.notify_of_kind("message")
+        assert "later" in frame["content"]
+        assert frame["meta"]["account"] == "owner"
+
+        # reopen stays limited to a recipient in the caller's account.
+        reply = await phone.request(
+            {
+                "type": proto.DM,
+                "to": ["session:xs-a1@default"],
+                "body": "x",
+                "reopen": "why",
+            }
+        )
+        assert reply["error"] == "reopen needs a recipient in your account"
+
+        # An account with no grant cannot address the default account by id,
+        # and the grant is one way.
+        bot = await srv.remote()
+        await bot.register("@xs-bot")
+        reply = await bot.request({"type": proto.WHOAMI})
+        assert reply["session_accounts"] == []
+        for client, ref in (
+            (bot, "session:xs-a1@default"),
+            (alice, "session:xs-phone@owner"),
+        ):
+            reply = await client.request({"type": proto.DM, "to": [ref], "body": "x"})
+            assert reply["error"] == "forbidden: session_accounts", ref
+        for client in (alice, plain, phone, later, bot):
             await client.close()
 
     asyncio.run(scenario())

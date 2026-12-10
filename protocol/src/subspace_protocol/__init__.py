@@ -546,7 +546,8 @@ class Dm(TypedDict):
     req_id: ReqId
     session_id: str
     # Handles, bare or "handle@account", or "session:<id>" for a session in the
-    # same account, with or without a handle.
+    # same account, with or without a handle. "session:<id>@<account>" names a
+    # session in an account of the sender's session_accounts.
     to: list[str]
     body: str  # at most 16 KiB of UTF-8
     intent: NotRequired[Intent]  # default "request"
@@ -752,6 +753,8 @@ class Posted(TypedDict):
     ordinal: int
     context: str
     members: int
+    # For a DM: the recipients, as the sender sees them.
+    to: NotRequired[list[str]]
 
 
 class ChannelList(TypedDict):
@@ -769,6 +772,7 @@ class SubscriptionList(TypedDict):
 class MessageStatusResult(TypedDict):
     type: Literal["message_status_result"]
     req_id: ReqId
+    id: NotRequired[str]  # the full id of the message
     delivered: list[str]
     pending: list[str]
     # One entry for each name in delivered and pending.
@@ -805,6 +809,8 @@ class WhoamiResult(TypedDict):
     session_id: str | None
     handle: str  # "" if the session holds none
     connections: int  # connections attached to the session
+    # The accounts whose sessions this account can address by session id.
+    session_accounts: NotRequired[list[str]]
 
 
 class Error(TypedDict):

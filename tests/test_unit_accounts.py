@@ -197,6 +197,35 @@ def test_invalid_files(text: str) -> None:
         a.parse(text, "default")
 
 
+def test_session_accounts_parses() -> None:
+    text = (
+        '[[account]]\nid = "owner"\npermissions = ["messaging"]\n'
+        'session_accounts = ["default"]\n'
+        '[[account]]\nid = "ci"\nsession_accounts = ["owner", "default"]\n'
+    )
+    parsed = a.parse(text, "default")
+    assert parsed["owner"].session_accounts == frozenset({"default"})
+    assert parsed["ci"].session_accounts == frozenset({"owner", "default"})
+    assert parsed["default"].session_accounts == frozenset()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Not valid for the default account, built-in or in the file.
+        '[[account]]\nid = "default"\nsession_accounts = ["ci"]\n'
+        '[[account]]\nid = "ci"\n',
+        # An account id that does not exist.
+        '[[account]]\nid = "ci"\nsession_accounts = ["nope"]\n',
+        '[[account]]\nid = "ci"\nsession_accounts = "default"\n',
+        '[[account]]\nid = "ci"\nsession_accounts = [1]\n',
+    ],
+)
+def test_invalid_session_accounts(text: str) -> None:
+    with pytest.raises(a.AccountsError):
+        a.parse(text, "default")
+
+
 def test_duplicate_credential_ids_across_accounts() -> None:
     _token, credential_id, digest = a.new_token()
     block = (

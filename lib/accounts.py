@@ -251,6 +251,8 @@ class Account:
     limits: Limits = field(default_factory=Limits)
     credentials: tuple[Credential, ...] = ()
     webhooks: tuple[Webhook, ...] = ()
+    # Accounts whose sessions this account can address by session id in a DM.
+    session_accounts: frozenset[str] = frozenset()
 
     def webhook(self, handle: str) -> Webhook | None:
         """The webhook of a session that holds ``handle`` ("" if none): the
@@ -451,6 +453,7 @@ def _parse_account(raw: object, index: int, default_id: str) -> Account:
             "limits",
             "credential",
             "webhook",
+            "session_accounts",
         },
         where,
     )
@@ -494,6 +497,15 @@ def _parse_account(raw: object, index: int, default_id: str) -> Account:
         raise AccountsError(
             f"{where}: max_severity must be one of {list(_SEVERITY_ORDER)}"
         )
+    session_accounts = raw.get("session_accounts", [])
+    if not isinstance(session_accounts, list) or not all(
+        isinstance(a, str) for a in session_accounts
+    ):
+        raise AccountsError(f"{where}: session_accounts must be a list of account ids")
+    if session_accounts and account_id == default_id:
+        raise AccountsError(
+            f"{where}: the default account cannot have session_accounts"
+        )
     credentials = raw.get("credential", [])
     if not isinstance(credentials, list):
         raise AccountsError(f"{where}: credential must be an array of tables")
@@ -520,6 +532,7 @@ def _parse_account(raw: object, index: int, default_id: str) -> Account:
             for i, c in enumerate(credentials)
         ),
         webhooks=webhooks,
+        session_accounts=frozenset(session_accounts),
     )
 
 
@@ -559,6 +572,13 @@ def parse(text: str, default_id: str) -> dict[str, Account]:
         accounts[account.id] = account
     if default_id not in accounts:
         accounts[default_id] = builtin_default(default_id)
+    for account in accounts.values():
+        unknown = account.session_accounts - set(accounts)
+        if unknown:
+            raise AccountsError(
+                f"account {account.id!r}: session_accounts names unknown "
+                f"accounts {sorted(unknown)}"
+            )
     return accounts
 
 

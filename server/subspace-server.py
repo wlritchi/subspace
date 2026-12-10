@@ -519,15 +519,16 @@ class RequestError(Exception):
     """A request fails; _handle_frame sends the message as an ERROR reply."""
 
 
-def _ensure_session(conn: Connection, key: str) -> None:
+def _ensure_session(key: str) -> None:
     """Make sure the session has a record, so that expiry finds its state.
-    Raises RequestError if the account is at its sessions limit."""
+    Raises RequestError if the session's account is at its sessions limit."""
     if SESSIONS.get(key) is not None:
         return
-    account = conn.account
+    account_id = sessions.split_key(key)[0]
+    account = ACCOUNTS.get(account_id)
     limit = account.limits.sessions if account is not None else 0
     if limit is not None:
-        used = sum(1 for r in SESSIONS.records() if r.account == conn.account_id)
+        used = sum(1 for r in SESSIONS.records() if r.account == account_id)
         if used >= limit:
             raise RequestError(
                 f"limit reached: sessions is {limit} for this account; reuse a "
@@ -549,7 +550,7 @@ def _session_key_for(conn: Connection, msg: dict) -> str | None:
     except sessions.SessionError:
         return None
     key = sessions.session_key(conn.account_id, session_id)
-    _ensure_session(conn, key)
+    _ensure_session(key)
     return key
 
 
@@ -594,7 +595,7 @@ async def _attach(conn: Connection, key: str, session_id: str) -> None:
     if conn.session_key == key:
         conn.session_id = session_id
         return
-    _ensure_session(conn, key)
+    _ensure_session(key)
     await _detach(conn)
     now = time.time()
     conns = CONNECTIONS.setdefault(key, [])
@@ -1071,6 +1072,7 @@ async def _handle_whoami(conn: Connection, msg: dict) -> None:
         session_id=sessions.split_key(key)[1] if key else None,
         handle=record.handle if record is not None else "",
         connections=len(CONNECTIONS.get(key, ())) if key else 0,
+        session_accounts=sorted(account.session_accounts),
     )
 
 
@@ -1817,17 +1819,25 @@ def _resolve_handle(ref: str, own_account: str) -> sessions.SessionRecord | None
 
 
 def _resolve_recipient(conn: Connection, ref: str) -> sessions.SessionRecord | None:
-    """The session that ``ref`` names: ``session:<id>`` in the caller's account,
-    else a handle. A session id that the server has not seen gets a record, so
-    that the message waits for the session. None if ``ref`` names no session.
-    Raises RequestError if the account is at its sessions limit."""
+    """The session that a DM recipient ``ref`` names: ``session:<id>`` in the
+    caller's account, ``session:<id>@<account>`` in an account of the caller's
+    grant, else a handle. A session id that the server has not seen gets a
+    record, so that the message waits for the session. None if ``ref`` names no
+    session. Raises RequestError if the session's account is at its sessions
+    limit, or if the caller has no grant for the account."""
+    account = conn.account
+    granted = account.session_accounts if account is not None else frozenset()
     try:
-        key = sessions.parse_session_ref(ref, conn.account_id)
+        key = sessions.parse_dm_session_ref(
+            ref, conn.account_id, granted, ACCOUNTS.accounts
+        )
+    except sessions.ForbiddenAccount as exc:
+        raise RequestError(str(exc)) from exc
     except sessions.SessionError:
         return None
     if key is None:
         return _resolve_handle(ref, conn.account_id)
-    _ensure_session(conn, key)
+    _ensure_session(key)
     return SESSIONS.get(key)
 
 
@@ -1850,11 +1860,15 @@ def _qualified(record: sessions.SessionRecord) -> str:
 
 
 def _unnamed_display(key: str, reader_account: str) -> str:
-    """A session with no handle as a reader sees it: ``session:<id>`` in its own
-    account, which a reader can address, else ``(unnamed@<account>)``."""
+    """A session with no handle as a reader sees it, in a form that the reader
+    can address: ``session:<id>`` in its own account, ``session:<id>@<account>``
+    in an account of the reader's grant. Else ``(unnamed@<account>)``."""
     account, session_id = sessions.split_key(key)
     if account == reader_account:
         return sessions.session_ref(session_id)
+    reader = ACCOUNTS.get(reader_account)
+    if reader is not None and account in reader.session_accounts:
+        return f"{sessions.session_ref(session_id)}@{account}"
     return f"(unnamed@{account})"
 
 
@@ -2336,12 +2350,14 @@ async def _handle_dm(websocket, conn: Connection, msg: dict) -> None:
         )
         return
     participants: dict[str, sessions.SessionRecord] = {key: record}
+    recipients: list[str] = []
     for ref in to:
         target = _resolve_recipient(conn, ref) if isinstance(ref, str) else None
         if target is None:
             await _send(websocket, proto.ERROR, msg, error=f"unknown agent {ref!r}")
             return
         participants[target.key] = target
+        recipients.append(_member_display(target.key, conn.account_id))
     reopen = msg.get("reopen") or ""
     if reopen and (err := _reopen_error(reopen, key, participants)) is not None:
         await _send(websocket, proto.ERROR, msg, error=err)
@@ -2375,6 +2391,7 @@ async def _handle_dm(websocket, conn: Connection, msg: dict) -> None:
         ordinal=message.ordinal,
         context=topic.key,
         members=len(topic.members),
+        to=recipients,
     )
 
 
@@ -2622,6 +2639,7 @@ async def _handle_message_status(websocket, conn: Connection, msg: dict) -> None
         websocket,
         proto.MESSAGE_STATUS_RESULT,
         msg,
+        id=target,
         delivered=[_member_display(k, conn.account_id) for k in delivered],
         pending=[_member_display(k, conn.account_id) for k in pending],
         recipients=_recipient_info(delivered + pending),

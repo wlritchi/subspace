@@ -111,6 +111,7 @@ label = "CI reviewers"
 channels = ["ci", "ops"]         # patterns; omit for all channels
 permissions = ["messaging"]      # see below
 max_severity = "normal"          # optional; see "Messages from other accounts"
+session_accounts = ["default"]   # optional; DMs by session id to these accounts
 
 [account.limits]                 # optional; see "Permissions and limits"
 sessions = 20

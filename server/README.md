@@ -150,6 +150,7 @@ label = "CI reviewers"
 channels = ["ci", "ops-*"]       # names or prefixes; omit for every channel
 permissions = ["messaging"]      # messaging, schedule, pr
 max_severity = "normal"          # posts and DMs are lowered to this
+session_accounts = []            # DM sessions of these accounts by id; see below
 
 [account.limits]                 # these are the defaults
 sessions = 20                    # sessions in the account
@@ -170,6 +171,12 @@ key_file = "/etc/subspace-keys/reviewer"  # optional; or key = "…"
 grace_seconds = 60               # wait this long after its last connection
 cooldown_seconds = 300           # at most one wake in this time, until it connects
 ```
+
+`session_accounts` lets each session of the account send a DM to
+`session:<id>@<account>`, a session in a listed account, and wake it. Give it
+only to an account whose credentials are as safe as those of the listed
+accounts. The default account cannot have it. See
+`docs/specs/2026-12-09-client-messages.md`.
 
 Make a credential with `scripts/new-credential.py <account>`. It prints the
 token once and the `[[account.credential]]` block to add. The server reloads the

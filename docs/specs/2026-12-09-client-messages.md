@@ -1,6 +1,6 @@
 # Structured results and session ids across accounts
 
-Status: draft. Date: 2026-12-09.
+Status: implemented. Date: 2026-12-09.
 
 This spec uses the terms of the [identity spec](2026-10-10-identity.md), the
 [gateway spec](2026-10-10-remote-agent-mcp.md) and the

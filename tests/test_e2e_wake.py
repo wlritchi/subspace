@@ -499,3 +499,48 @@ def test_dm_by_session_id_wakes_a_session_with_no_handle(
 
     with server_process(_core_env(core_port, tmp_path)):
         asyncio.run(scenario())
+
+
+def test_dm_by_session_id_across_accounts_wakes(tmp_path: Path, hooks: Hooks) -> None:
+    """A DM from a granted account to ``session:<id>@default`` wakes the session
+    through the default account's webhook, with the sender as the recipient sees
+    it."""
+    phone_token, phone_id, phone_digest = accounts.new_token()
+    base = f"http://127.0.0.1:{hooks.port}"
+    (tmp_path / "accounts.toml").write_text(
+        f'[[account]]\nid = "default"\n'
+        f'[[account.webhook]]\nurl = "{base}/xdefault"\ngrace_seconds = {GRACE}\n'
+        f'[[account]]\nid = "owner"\npermissions = ["messaging"]\n'
+        f'session_accounts = ["default"]\n'
+        f'[[account.credential]]\nid = "{phone_id}"\n'
+        f'secret_sha256 = "{phone_digest}"\n'
+    )
+    core_port = free_port()
+
+    async def scenario() -> None:
+        phone = await WsClient.open(core_port, phone_token)
+        await phone.register("xw-phone")  # no handle
+        await asyncio.sleep(0.5)
+        reply = await phone.request(
+            {"type": proto.DM, "to": ["session:xw-stopped@default"], "body": "go"}
+        )
+        assert reply["type"] == proto.POSTED, reply
+        [call] = await hooks.wait_for("/xdefault", 1, 5.0)
+        assert call["body"]["account"] == "default"
+        assert call["body"]["session"] == "xw-stopped"
+        assert call["body"]["pending"] == 1
+        [item] = call["body"]["items"]
+        assert item["from"] == "(unnamed@owner)"
+        assert item["short_id"] == f"#{reply['ordinal']}"
+        assert "go" not in json.dumps(call["body"])
+        # The woken session connects and gets the message.
+        stopped = await WsClient.open(core_port, MASTER)
+        await stopped.register("xw-stopped")
+        frame = await stopped.notify_of_kind("message")
+        assert frame["meta"]["account"] == "owner"
+        assert "go" in frame["content"]
+        await phone.close()
+        await stopped.close()
+
+    with server_process(_core_env(core_port, tmp_path)):
+        asyncio.run(scenario())

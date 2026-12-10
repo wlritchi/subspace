@@ -12,7 +12,7 @@ server. Records persist one JSON file per session under ``<data_dir>/sessions/``
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -165,6 +165,39 @@ def parse_session_ref(ref: str, own_account: str) -> str | None:
     session_id = ref[len(SESSION_REF_PREFIX) :]
     validate_session_id(session_id)
     return session_key(own_account, session_id)
+
+
+class ForbiddenAccount(SessionError):
+    """A DM recipient names a session in an account that the sender's account has
+    no grant for."""
+
+
+def parse_dm_session_ref(
+    ref: str,
+    own_account: str,
+    granted: frozenset[str],
+    known_accounts: Collection[str],
+) -> str | None:
+    """The session key for a DM recipient ``session:<id>`` or
+    ``session:<id>@<account>``, or None if ``ref`` has no ``session:`` prefix.
+
+    A session id can contain ``@``, so the text splits at the last ``@`` only if
+    the part after it is a known account. That part names the session's account
+    if it is ``own_account`` or in ``granted``. Raises ForbiddenAccount for any
+    other known account, and InvalidSessionId for a bad id. If the part after
+    the last ``@`` is not a known account, the whole text is a session id in
+    ``own_account``.
+    """
+    if not ref.startswith(SESSION_REF_PREFIX):
+        return None
+    text = ref[len(SESSION_REF_PREFIX) :]
+    session_id, sep, account = text.rpartition("@")
+    if not sep or not session_id or account not in known_accounts:
+        return parse_session_ref(ref, own_account)
+    if account != own_account and account not in granted:
+        raise ForbiddenAccount("forbidden: session_accounts")
+    validate_session_id(session_id)
+    return session_key(account, session_id)
 
 
 def display_handle(record: SessionRecord, reader_account: str) -> str:

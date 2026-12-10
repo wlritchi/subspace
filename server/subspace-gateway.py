@@ -62,7 +62,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any, NotRequired, TypedDict
 
 import subspace_protocol as proto
 import uvicorn
@@ -97,7 +97,7 @@ from mcp.shared.auth import (
     OAuthToken,
     ProtectedResourceMetadata,
 )
-from mcp_types import ListToolsResult
+from mcp_types import CallToolResult, ListToolsResult, TextContent
 from pydantic import AnyUrl, Field, ValidationError
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
@@ -172,7 +172,12 @@ def _credential_id(token: str) -> str:
 
 
 class GatewayError(Exception):
-    """A failure to show to the agent as the tool result."""
+    """A failure to show to the agent as the tool result. ``error`` is the core
+    error string for a core error reply, else the message."""
+
+    def __init__(self, message: str, error: str | None = None) -> None:
+        super().__init__(message)
+        self.error: str = message if error is None else error
 
 
 # --------------------------------------------------------------------------- #
@@ -1386,22 +1391,34 @@ async def _call(ctx: Context, frame: dict[str, Any], verb: str) -> dict:
     session = await _session(ctx)
     reply = await session.request(frame)
     if reply.get("type") == proto.ERROR:
-        raise GatewayError(f"Could not {verb}: {reply.get('error')}")
+        error = str(reply.get("error"))
+        raise GatewayError(f"Could not {verb}: {error}", error)
     return reply
 
 
+ToolResult = str | CallToolResult
+
+
 def _tool(
-    fn: Callable[..., Awaitable[str]],
-) -> Callable[..., Awaitable[str]]:
-    """Register ``fn`` as a tool, and turn a GatewayError into its message."""
+    fn: Callable[..., Awaitable[ToolResult]],
+) -> Callable[..., Awaitable[ToolResult]]:
+    """Register ``fn`` as a tool, and turn a GatewayError into its message.
+
+    A tool that returns ``Annotated[CallToolResult, <TypedDict>]`` has a
+    structured result: the SDK publishes the TypedDict as its outputSchema. For
+    such a tool, a GatewayError becomes an error result with
+    ``{"error": ...}`` as its structured content."""
+    structured = fn.__annotations__.get("return") is not str
 
     @functools.wraps(fn)
-    async def wrapper(*args: Any, **kwargs: Any) -> str:
+    async def wrapper(*args: Any, **kwargs: Any) -> ToolResult:
         used: list[CoreSession] = []
         reset = _CALL_SESSIONS.set(used)
         try:
             return await fn(*args, **kwargs)
         except GatewayError as exc:
+            if structured:
+                return _result(str(exc), {"error": exc.error}, is_error=True)
             return str(exc)
         finally:
             _CALL_SESSIONS.reset(reset)
@@ -1410,6 +1427,20 @@ def _tool(
 
     mcp.tool()(wrapper)
     return fn
+
+
+def _result(text: str, data: dict[str, Any], is_error: bool = False) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content=data,
+        is_error=is_error,
+    )
+
+
+def _present(**fields: Any) -> dict[str, Any]:
+    """The fields that have a value: a field that the core does not send is
+    absent from a structured result, not null."""
+    return {k: v for k, v in fields.items() if v is not None}
 
 
 def _fmt_time(epoch: float | None) -> str:
@@ -1449,9 +1480,30 @@ def _render_batch(session: CoreSession, items: list[dict]) -> str:
 # --- session and identity ---------------------------------------------------
 
 
+class WhoamiOutput(TypedDict):
+    account: str
+    label: str
+    permissions: list[str]
+    # Channel name patterns ("name", "prefix*"). None means every channel.
+    channels: list[str] | None
+    max_severity: str
+    # The session fields are absent if the request names no session.
+    session_id: NotRequired[str]
+    handle: NotRequired[str]  # "" if the session holds none
+    connections: NotRequired[int]
+    # The accounts whose sessions this account can address by session id.
+    session_accounts: NotRequired[list[str]]
+
+
 @_tool
-async def whoami(ctx: Context) -> str:
+async def whoami(ctx: Context) -> Annotated[CallToolResult, WhoamiOutput]:
     """Show your account, permissions, channel scope, and attached session and handle."""
+    text, data = await _whoami(ctx)
+    return _result(text, data)
+
+
+async def _whoami(ctx: Context) -> tuple[str, dict[str, Any]]:
+    """The whoami text and its structured content."""
     token = _bearer(ctx.headers or {})
     spec = _spec(ctx)
     if spec is not None:
@@ -1475,7 +1527,19 @@ async def whoami(ctx: Context) -> str:
                 f"⚠️ {reply['connections']} connections are attached to this "
                 "session; delivery can be split between them."
             )
-    return "\n".join(lines)
+    data = _present(
+        account=reply.get("account"),
+        label=reply.get("label"),
+        permissions=reply.get("permissions"),
+        max_severity=reply.get("max_severity"),
+        session_accounts=reply.get("session_accounts"),
+    )
+    data["channels"] = channels
+    if reply.get("session_id") is not None:
+        data["session_id"] = reply["session_id"]
+        data["handle"] = reply.get("handle") or ""
+        data["connections"] = int(reply.get("connections") or 0)
+    return "\n".join(lines), data
 
 
 @_tool
@@ -1504,7 +1568,7 @@ async def attach(ctx: Context, session_id: str = "", handle: str = "") -> str:
             "beyond this call. " + _NOT_ATTACHED.split(". ", 1)[1]
         )
     GATEWAY.attach(_bearer(ctx.headers or {}), mcp_session, session_id or f"@{handle}")
-    return await whoami(ctx)
+    return (await _whoami(ctx))[0]
 
 
 @_tool
@@ -1728,6 +1792,13 @@ async def post(
     return f"Posted #{reply.get('ordinal')} to #{channel} ({members} members).{alone}"
 
 
+class DmOutput(TypedDict):
+    id: str  # the full message id
+    ordinal: int  # the N of #N
+    context: str  # the DM topic key
+    to: NotRequired[list[str]]  # the recipients, as the sender sees them
+
+
 @_tool
 async def dm(
     ctx: Context,
@@ -1736,7 +1807,7 @@ async def dm(
     intent: str = "request",
     severity: str = "normal",
     reopen: str | None = None,
-) -> str:
+) -> Annotated[CallToolResult, DmOutput]:
     """Send a direct message to one or more agents by handle.
 
     A DM is a private thread keyed by its participants, so messaging the same agents
@@ -1746,7 +1817,8 @@ async def dm(
         to: a list of handles (name, or name@account for an agent in another
             account; see list_agents), or session:<id> for a session in your
             account, with or without a handle. A session that is offline gets
-            the message when it connects.
+            the message when it connects. session:<id>@<account> names a
+            session in an account that whoami lists in session_accounts.
         body: the message text.
         intent: 'request' (default), 'question', 'reply', or 'fyi' (terminal — no
             reply expected).
@@ -1766,7 +1838,15 @@ async def dm(
     if reopen:
         frame["reopen"] = reopen
     reply = await _call(ctx, frame, "send the DM")
-    return f"Sent #{reply.get('ordinal')} to {', '.join(to)}."
+    return _result(
+        f"Sent #{reply.get('ordinal')} to {', '.join(to)}.",
+        _present(
+            id=reply.get("id"),
+            ordinal=reply.get("ordinal"),
+            context=reply.get("context"),
+            to=reply.get("to"),
+        ),
+    )
 
 
 @_tool
@@ -1789,8 +1869,29 @@ async def react(ctx: Context, message_id: str, reaction: str) -> str:
     return f"Reacted '{reaction}' to {message_id}."
 
 
+class RecipientOutput(TypedDict):
+    name: str
+    connected: bool
+    last_seen: NotRequired[float]  # seconds since the epoch
+    last_acked: NotRequired[float]
+
+
+class ReactionOutput(TypedDict):
+    by: str
+    reaction: str
+
+
+class MessageStatusOutput(TypedDict):
+    id: str  # the full message id
+    delivered: list[RecipientOutput]
+    pending: list[RecipientOutput]
+    reactions: list[ReactionOutput]
+
+
 @_tool
-async def message_status(ctx: Context, message_id: str) -> str:
+async def message_status(
+    ctx: Context, message_id: str
+) -> Annotated[CallToolResult, MessageStatusOutput]:
     """Show who has received a message, who is still pending, and any reactions to it.
 
     'Delivered' means the message reached that agent (it pulled it, or its client
@@ -1816,16 +1917,36 @@ async def message_status(ctx: Context, message_id: str) -> str:
             parts.append(f"{n} ({state})")
         return ", ".join(parts) or "nobody"
 
+    def _info(names: list[str]) -> list[dict[str, Any]]:
+        out = []
+        for n in names:
+            info = recipients.get(n) or {}
+            out.append(
+                _present(
+                    name=n,
+                    connected=bool(info.get("connected")),
+                    last_seen=info.get("last_seen"),
+                    last_acked=info.get("last_acked"),
+                )
+            )
+        return out
+
+    delivered = reply.get("delivered") or []
+    pending = reply.get("pending") or []
     lines = [
-        f"Delivered: {_who(reply.get('delivered') or [])}",
-        f"Pending: {_who(reply.get('pending') or [])}",
+        f"Delivered: {_who(delivered)}",
+        f"Pending: {_who(pending)}",
     ]
     reactions = reply.get("reactions") or []
     if reactions:
         lines.append(
             "Reactions: " + ", ".join(f"{r['by']} {r['reaction']}" for r in reactions)
         )
-    return "\n".join(lines)
+    data = _present(id=reply.get("id"))
+    data["delivered"] = _info(delivered)
+    data["pending"] = _info(pending)
+    data["reactions"] = [{"by": r["by"], "reaction": r["reaction"]} for r in reactions]
+    return _result("\n".join(lines), data)
 
 
 @_tool

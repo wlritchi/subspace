@@ -220,6 +220,98 @@ def test_messaging_round_trip(stack: Stack) -> None:
     asyncio.run(scenario())
 
 
+def test_structured_results(stack: Stack) -> None:
+    """whoami, dm and message_status declare an outputSchema and give
+    structuredContent next to the same text as before. A core error gives
+    isError and {"error": ...}."""
+
+    async def scenario() -> None:
+        target = await stack.local("sr-t1", "sr-target")
+        async with stack.mcp("?session=sr-phone", account="owner") as phone:
+            tools = {t.name: t for t in (await phone.list_tools()).tools}
+            for name, fields in (
+                ("whoami", {"account", "session_accounts", "session_id"}),
+                ("dm", {"id", "ordinal", "context", "to"}),
+                ("message_status", {"id", "delivered", "pending", "reactions"}),
+            ):
+                schema = tools[name].output_schema
+                assert schema is not None, name
+                assert fields <= set(schema["properties"]), name
+
+            result = await phone.call_tool("whoami", {})
+            assert not result.is_error
+            assert result.content[0].text.startswith("account: owner (no label)")
+            assert "session: sr-phone" in result.content[0].text
+            assert result.structured_content == {
+                "account": "owner",
+                "label": "",
+                "permissions": ["messaging"],
+                "channels": None,
+                "max_severity": "normal",
+                "session_accounts": ["default"],
+                "session_id": "sr-phone",
+                "handle": "",
+                "connections": 1,
+            }
+
+            to = ["session:sr-t1@default"]
+            result = await phone.call_tool("dm", {"to": to, "body": "from the app"})
+            assert not result.is_error
+            sent = result.structured_content
+            assert result.content[0].text == (
+                f"Sent #{sent['ordinal']} to session:sr-t1@default."
+            )
+            assert sent["id"].startswith("msg:dm:")
+            assert sent["context"] == "dm:session:sr-phone@owner,sr-target@default"
+            assert sent["to"] == ["sr-target@default"]
+            frame = await target.notify_of_kind("message")
+            assert frame["meta"]["account"] == "owner"
+            assert "from the app" in frame["content"]
+
+            result = await phone.call_tool(
+                "message_status", {"message_id": f"#{sent['ordinal']}"}
+            )
+            assert not result.is_error
+            status = result.structured_content
+            assert status["id"] == sent["id"]
+            assert status["reactions"] == []
+            [entry] = status["delivered"] + status["pending"]
+            assert entry["name"] == "sr-target@default"
+            assert entry["connected"] is True
+            assert isinstance(entry["last_seen"], float)
+            assert result.content[0].text.startswith("Delivered: ")
+
+            result = await phone.call_tool("message_status", {"message_id": "#999999"})
+            assert result.is_error
+            assert result.structured_content == {"error": "unknown message '#999999'"}
+            assert result.content[0].text == (
+                "Could not get the status: unknown message '#999999'"
+            )
+        async with stack.mcp("?session=sr-bot") as bot:
+            result = await bot.call_tool("dm", {"to": to, "body": "x"})
+            assert result.is_error
+            assert result.structured_content == {"error": "forbidden: session_accounts"}
+            assert result.content[0].text == (
+                "Could not send the DM: forbidden: session_accounts"
+            )
+            result = await bot.call_tool("whoami", {})
+            assert result.structured_content["session_accounts"] == []
+        async with stack.mcp(account="owner") as unattached:
+            result = await unattached.call_tool("whoami", {})
+            # No session fields when the request names no session.
+            assert set(result.structured_content) == {
+                "account",
+                "label",
+                "permissions",
+                "channels",
+                "max_severity",
+                "session_accounts",
+            }
+        await target.close()
+
+    asyncio.run(scenario())
+
+
 def test_wait_for_messages(stack: Stack) -> None:
     async def scenario() -> None:
         alice = await stack.local("wait-s1", "wait-alice")
