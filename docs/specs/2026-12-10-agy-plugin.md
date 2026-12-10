@@ -63,16 +63,26 @@ The spike verified these facts (agy 1.5.28):
   the conversation.
 - **Presence.** Each agy process holds an `flock` on
   `~/.gemini/antigravity-cli/presence/<conversation_id>.lock` for the
-  conversation that it has open.
+  conversation that it has open in the TUI. `/new` and `/resume` move the lock
+  at once. Subagents take no lock. On btrfs, the device in `/proc/locks` is not
+  the device that `stat` gives, so a lock is found by its inode only.
 - **Hooks.** `SessionStart`, `PreInvocation`, `PostInvocation` and `Stop` hooks
-  get `conversationId` on stdin and `ANTIGRAVITY_CONVERSATION_ID` in the
-  environment. Their parent process is the agy process. `PreInvocation` runs
-  before each model call, also between the steps of a turn, and its
-  `injectSteps` reach the model at that call.
+  get `conversationId` and `rootConversationId` on stdin, and
+  `ANTIGRAVITY_CONVERSATION_ID`, `PLUGIN_ROOT`, `PLUGIN_DATA` and `TMUX_PANE`
+  in the environment. Their parent process is the agy process, and their
+  working directory is the plugin root. `PreInvocation` runs before each model
+  call, also between the steps of a turn and in a turn that a send started,
+  and its `injectSteps` reach the model at that call. `SessionStart` runs at
+  the first prompt of a new conversation (also after `/new`) and for each
+  subagent; it does not run for `/resume` or `--conversation <id>`.
 - **MCP.** agy starts one stdio process for each MCP server when the agy
-  process starts. Each `tools/call` has
+  process starts, with `PLUGIN_ROOT`, `PLUGIN_DATA` and the environment of agy
+  (`TMUX_PANE` too). Each `tools/call` has
   `_meta["antigravity.google/conversation_id"]` and
   `_meta["antigravity.google/root_conversation_id"]`.
+- **Install.** `agy plugin install <dir>` copies the plugin to
+  `~/.gemini/config/plugins/<dir name>/`. Its data directory is
+  `~/.gemini/antigravity-cli/plugin_data/<dir name>/`.
 - **Sandbox.** A `run_command` in agy's terminal sandbox can connect to a Unix
   socket in the plugin's data directory
   (`~/.gemini/antigravity-cli/plugin_data/<plugin>/`). It cannot connect to a
@@ -85,7 +95,7 @@ subspace server ──WebSocket──▶ relay (MCP server, one per agy process)
                                  │  ▲
          agentapi send-message ──┘  │ Unix socket: route, claim, state
          (route from the agent)     │
-                                 hooks (PreInvocation, SessionStart, Stop)
+                                 hooks (SessionStart, PreInvocation)
                                  subspace-agy-connect (agent run_command)
 ```
 
@@ -115,7 +125,7 @@ plugin/subspace/
 ├── hooks/hooks.json                # Claude Code (unchanged)
 ├── .antigravity-plugin/plugin.json # agy manifest
 ├── mcp_config.json                 # agy: the relay, with SUBSPACE_HARNESS=agy
-├── hooks.json                      # agy: SessionStart, PreInvocation, Stop, PreToolUse
+├── hooks.json                      # agy: SessionStart, PreInvocation, PreToolUse
 ├── hooks/agy-*.py                  # agy hook scripts
 ├── bin/subspace-agy-connect        # gives the route to the relay
 ├── mcp/subspace-relay.py           # one relay; the harness picks the delivery
@@ -128,15 +138,18 @@ ignores the agy files. `agy plugin validate` warns about the Claude Code
 files; that is expected for a multi-provider plugin.
 
 The user installs the plugin from a checkout:
-`agy plugin install <checkout>/plugin/subspace`. Install from a repository URL
-is a later step; the spike did not check if agy can install a subdirectory.
+`agy plugin install <checkout>/plugin/subspace`. agy copies the directory, so
+an update is a new install. Install from a repository URL is a later step; the
+spike did not check if agy can install a subdirectory.
 
 `mcp_config.json` runs the relay with `uv run -qs` and sets
-`SUBSPACE_HARNESS=agy`. It declares optional `variables` for the server URL
-and token, and maps them to `SUBSPACE_OPTION_WS_URL` and
-`SUBSPACE_OPTION_TOKEN`. The credential steps of the
+`SUBSPACE_HARNESS=agy`. It declares no `variables`: a server with `variables`
+keeps the whole plugin off until the user fills them in, also if they are only
+optional. The credential steps of the
 [relay credentials spec](2026-11-11-relay-credentials.md) do not change, so a
-relay and a server on one machine need no setup.
+relay and a server on one machine need no setup. For a remote server, the user
+sets `SUBSPACE_WS_URL` and `SUBSPACE_TOKEN` (or a token file) in the
+environment that agy starts in; the relay gets the environment of agy.
 
 The relay script gets a delivery interface with two implementations: the
 channel delivery of today, and the agy delivery of this spec. The tools, the
@@ -155,11 +168,13 @@ This is the id that hooks get, that names the presence lock, and that
   pid.
 - **The registered conversation.** It is the conversation whose presence lock
   the agy process holds. The relay reads `/proc/locks`, and finds the lock
-  file by its inode. The `SessionStart` hook sends its `conversationId` to the
-  relay at once, so that the relay need not wait for its next check. The relay
-  registers the id only if the lock check agrees. This keeps out the
-  conversations of subagents and `/swarm` workers.
-- **A change of conversation.** `/new` or `/resume` in the TUI moves the lock.
+  file in the presence directory by its inode. Each hook contact (the
+  `SessionStart` and `PreInvocation` hooks) starts a lock check at once, so
+  that the relay need not wait for its next poll. The relay registers an id
+  only from the lock. This keeps out the conversations of subagents and
+  `/swarm` workers, which have no lock.
+- **A change of conversation.** `/new` or `/resume` in the TUI moves the lock,
+  and no hook runs until the next prompt.
   The relay checks the lock every 5 s and at each hook contact. On a change it
   registers the new id, with the same rules as the Claude Code relay after
   `/resume`: it discards the local buffers of the earlier session, whose items
@@ -177,7 +192,9 @@ This is the id that hooks get, that names the presence lock, and that
 `run_command`, inside the terminal sandbox. It reads `ANTIGRAVITY_LS_ADDRESS`
 and `ANTIGRAVITY_CSRF_TOKEN`, and sends them to each `relay-*.sock` in the
 plugin data directory, because the script cannot rely on process ids inside
-the sandbox. It prints one line: `connected`, or why no relay took the route.
+the sandbox. The data directory has the name of the plugin root, which is the
+parent of the script's directory. It prints one line: `connected`, or why no
+relay took the route.
 It never prints the token. A relay that refuses a route forgets it.
 
 A relay takes the route only if both checks pass:
@@ -186,7 +203,8 @@ A relay takes the route only if both checks pass:
    process (`/proc/net/tcp`, `/proc/net/tcp6` and `/proc/<agy pid>/fd`). This
    check prevents the two-writer case.
 2. `agentapi get-conversation-metadata <registered id>` with the route
-   succeeds. This check proves the token.
+   succeeds: exit status 0 and JSON with no `error`. (A bad token gives exit
+   status 0 and an `error`.) This check proves the token.
 
 The relay keeps the route in memory only. It never logs it or writes it to a
 file. The route is valid for the life of the agy process, which is also the
@@ -201,8 +219,10 @@ the hook injects one system message:
 > your task.
 
 The relay asks again at most every 30 minutes while it has no route. A
-`PreToolUse` hook returns `auto_approve` for that exact command line, so the
-command needs no approval in modes that would ask.
+`PreToolUse` hook (matcher `run_command`) returns `{"decision": "allow"}` for
+that exact command line, so the command needs no approval in modes that would
+ask. For each other command it writes nothing: agy reads an empty object `{}`
+as a deny.
 
 ### Delivery
 
@@ -230,17 +250,21 @@ has one such block for each item. A claim uses the same text in one
 
 **Claim.** The `PreInvocation` hook connects to the relay and sends
 `claim` with the hook's `conversationId`. If the id is the registered session,
-the relay answers with the held items that pass the threshold. The hook writes
-them as one `systemMessage` in `injectSteps`, then sends `done`, and the relay
-acks them. If the hook ends before `done`, the items stay unacked and the next
+the relay answers with the items that it holds for delivery: PR events,
+callbacks, and the messages that pass the threshold. Messages under the
+threshold stay held for `catch_up`. The hook writes the items as one
+`systemMessage` in `injectSteps`, with a short `metadata.user_markdown` line
+(`subspace: 2 messages`) so that the TUI shows that a delivery came. Then it
+sends `done`, and the relay acks them. If the hook ends before `done`, the
+items stay unacked and the next
 claim gets them again. This is the protocol of the Claude Code
 `UserPromptSubmit` claim, at each model call instead of at the first prompt.
 The hook waits for the relay at most about 2 s, because it delays each model
 call. A hook for another conversation (a subagent) gets nothing.
 
-**The user does not see the message.** The TUI shows the agent's reply to a
-sent message, but not the message itself. The spike did not check if
-`--title` shows something. For now, the agent's reply is the only sign.
+**The user does not see a sent message.** The TUI shows the agent's reply to
+a sent message, but not the message itself, and `--title` shows nothing. For
+a send, the agent's reply is the only sign.
 
 ### Hold, ack and replay
 
@@ -345,25 +369,24 @@ sidecars (agy issue #2016), a sidecar can be reconsidered.
   sender and says that it is an agent message. The threshold and the
   `max_severity` of the sender's account apply as before.
 - **Auto-approve.** The `PreToolUse` hook approves only the exact connect
-  command line, not a prefix.
+  command line, not a prefix. It gives no decision for other commands.
 
 ## Checks before implementation
 
-The spike did not cover these. Check each with agy 1.5.28 or later:
+The spike did not cover these. They were checked with agy 1.5.28 on
+2026-12-10, with a probe plugin (hooks, a stdio MCP server, the connect script)
+in a private tmux server, in auto mode with Gemini 4 Neon (11 model turns).
 
-1. `SessionStart` for `agy --conversation <id>`, `/resume` and `/new`, and for
-   subagent and `/swarm` conversations.
-2. `--conversation <id>` keeps the id, and `-i` gives a first prompt whose
-   `PreInvocation` runs.
-3. The connect script runs from the plugin root in the terminal sandbox, and
-   the models in use run it when the hook asks. (In the spike, a Gemini model
-   first refused to run `env | grep` for the token.)
-4. A `PreToolUse` `auto_approve` lets the connect run in the default mode.
-5. The relay's environment has `TMUX_PANE` when agy runs in tmux.
-6. A send while agy shows a tool approval prompt or an `ask_question`.
-7. `send-message --title`: does the TUI show it?
-8. `mcp_config.json` `variables` can be optional, so that a local install
-   needs no setup.
+| Check                                                      | Result                                                                                                                                                                                                                                                                             |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. `SessionStart` for resume, `/resume`, `/new`, subagents | Runs at the first prompt of a new conversation and of `/new`, and for each subagent (its own `conversationId`, the parent's `rootConversationId`). Not for `--conversation` or `/resume`. `/new` and `/resume` move the presence lock at once, with no hook. `/swarm` not checked. |
+| 2. `--conversation <id> -i <prompt>`                       | The id stays. The prompt's `PreInvocation` runs (`invocationNum` 0).                                                                                                                                                                                                               |
+| 3. Connect from the plugin root, in the sandbox            | Works from the installed copy. Gemini 4 Neon ran it at once when an injected system message asked.                                                                                                                                                                                 |
+| 4. `PreToolUse` approval                                   | The output is `{"decision": "allow"}` (there is no `auto_approve`). An output of `{}` denies the tool call; no output leaves the normal flow. In auto mode the connect needs no approval.                                                                                          |
+| 5. `TMUX_PANE`                                             | In the environment of the MCP server and of the hooks.                                                                                                                                                                                                                             |
+| 6. A send during a prompt                                  | During `ask_question`: the question stays, and the model gets the message after the answer, in the same turn. A tool approval prompt did not come up in auto mode, so it was not checked.                                                                                          |
+| 7. `send-message --title`                                  | The TUI shows nothing.                                                                                                                                                                                                                                                             |
+| 8. Optional `variables`                                    | No: `agy plugin validate` and `install` say that a server with `variables` keeps the plugin off until the user fills them in. The plugin declares none.                                                                                                                            |
 
 ## Tests
 
