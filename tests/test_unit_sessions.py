@@ -210,7 +210,23 @@ def test_valid_harness(value: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "value", [None, "", "Agy", "a/b", "a b", "a{b}", "a" * 65, "é", 7, ["agy"]]
+    "value",
+    [
+        None,
+        "",
+        "Agy",
+        "a/b",
+        "a b",
+        "a{b}",
+        "a" * 65,
+        "é",
+        7,
+        ["agy"],
+        ".",
+        "..",
+        "-x",
+        ".agy",
+    ],
 )
 def test_invalid_harness_is_the_default(value: object) -> None:
     assert s.normalize_harness(value) == s.DEFAULT_HARNESS == "claude-code"

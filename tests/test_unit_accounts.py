@@ -1106,6 +1106,9 @@ def test_webhook_parse() -> None:
         'handle = "runner"\nurl = "https://hooks.example.com/run"\n'
         "cooldown_seconds = -1\n",
         'handle = "runner"\nurl = "https://hooks.example.com/run"\nretries = 3\n',
+        # A client names the harness, so it must not choose the host.
+        'handle = "runner"\nurl = "https://{harness}.example.com/run"\n',
+        'handle = "runner"\nurl = "https://hooks.example.com:{harness}/run"\n',
     ],
 )
 def test_invalid_webhooks(webhook: str) -> None:

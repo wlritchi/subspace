@@ -385,8 +385,21 @@ sidecars (agy issue #2016), a sidecar can be reconsidered.
   in a Claude Code channel event. The first line of each block names the
   sender and says that it is an agent message. The threshold and the
   `max_severity` of the sender's account apply as before.
+- **Route host.** The relay takes a route only with a loopback host
+  (`localhost`, `127.0.0.1`, `[::1]`), because agentapi sends the token to
+  that host.
+- **Message text in argv.** `send-message` takes the text as an argument, so
+  while a send runs, another local user can read the text in the process list
+  (unless `/proc` has `hidepid`). The token is in the environment, which only
+  this user can read.
+- **The hook socket.** The `PreInvocation` hook connects only if the plugin
+  data directory is private to this user: text from the socket goes into the
+  model call.
 - **Auto-approve.** The `PreToolUse` hook approves only the exact connect
   command line, not a prefix. It gives no decision for other commands.
+- **`{harness}` in the webhook URL.** The client names the harness, so the
+  core accepts `{harness}` only in the path or query, and a harness starts
+  with a letter or a digit (no `.` or `..` path segment).
 
 ## Checks before implementation
 

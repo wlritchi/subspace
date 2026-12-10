@@ -1663,7 +1663,7 @@ class AgyClient(DaemonClient):
             return False, "this relay found no agy process"
         port = agy_state.address_port(address)
         if port is None:
-            return False, "the address has no port"
+            return False, "the address is not a loopback host and port"
         if port not in agy_state.listening_ports(self._agy_pid):
             # The route of another agy process. A send through it would run
             # the conversation in that process too.

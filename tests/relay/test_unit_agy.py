@@ -165,6 +165,8 @@ def test_listening_ports_are_the_listening_sockets_of_the_process(tmp_path):
         ("localhost:0", None),
         ("localhost:70000", None),
         ("localhost:x1", None),
+        ("evil.example:39107", None),  # the token would go to that host
+        ("10.0.0.1:39107", None),
     ],
 )
 def test_address_port(address, port):

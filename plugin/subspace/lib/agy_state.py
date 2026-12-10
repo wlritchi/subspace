@@ -207,11 +207,15 @@ def process_age(pid: int, proc: Path = PROC) -> float | None:
     return max(0.0, uptime - started)
 
 
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
+
+
 def address_port(address: str) -> int | None:
     """The port of a local-server address such as "localhost:39107" or
-    "[::1]:39107", or None if the address has no valid port."""
-    _, sep, port = address.rpartition(":")
-    if not sep or not port.isdigit():
+    "[::1]:39107", or None if the address has no valid port or its host is
+    not a loopback host. agentapi sends the token to that host."""
+    host, sep, port = address.rpartition(":")
+    if not sep or host not in LOOPBACK_HOSTS or not port.isdigit():
         return None
     value = int(port)
     return value if 0 < value < 65536 else None

@@ -28,7 +28,9 @@ _SESSION_ID_RE = re.compile(r"^[\x21-\x7e]{1,128}\Z")
 # The agent program of a session, for the wake. A value that is not valid
 # becomes the default, because a wrong harness must not stop a register.
 DEFAULT_HARNESS = "claude-code"
-_HARNESS_RE = re.compile(r"^[a-z0-9._-]{1,64}\Z")
+# A leading letter or digit: "." or ".." in the wake URL path would name
+# another path on the webhook host.
+_HARNESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 
 # A session id with this prefix names a session that attached by handle.
 HANDLE_SESSION_PREFIX = "@"

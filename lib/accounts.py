@@ -416,6 +416,9 @@ def _parse_webhook(raw: object, where: str) -> Webhook:
         parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS
     ):
         raise AccountsError(f"{where}: url must be https (http only on loopback)")
+    if "{harness}" in parsed.scheme + parsed.netloc:
+        # A client names the harness, so it must not choose the host.
+        raise AccountsError(f"{where}: {{harness}} can be only in the path or query")
     key = raw.get("key", "")
     if not isinstance(key, str) or not _WEBHOOK_KEY_RE.match(key):
         # An HTTP header must be ASCII. A key that is not would fail in the

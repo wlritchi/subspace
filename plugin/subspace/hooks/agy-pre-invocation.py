@@ -116,7 +116,14 @@ def main() -> None:
     data_dir = os.environ.get("PLUGIN_DATA")
     agy_pid = os.getppid()
     written = False
-    if isinstance(conversation_id, str) and conversation_id and data_dir:
+    # Another user could put a socket in a directory that is not private, and
+    # inject text into the model call.
+    if (
+        isinstance(conversation_id, str)
+        and conversation_id
+        and data_dir
+        and agy_state.is_private_dir(Path(data_dir))
+    ):
         socket_path = agy_state.relay_socket(Path(data_dir), agy_pid)
         age = agy_state.process_age(agy_pid)
         starting = age is None or age < RELAY_START_SECONDS
