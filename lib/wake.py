@@ -8,6 +8,7 @@ without a server. stdlib only.
 """
 
 import json
+from urllib.parse import quote
 
 # Delays before the second, third, and fourth attempt.
 RETRY_DELAYS = (5.0, 30.0, 120.0)
@@ -52,17 +53,31 @@ def retryable(status: int | None) -> bool:
 MAX_NOTE = 200
 
 
-def body(account: str, session: str, handle: str, items: list[dict]) -> dict:
+def body(
+    account: str, session: str, handle: str, harness: str, items: list[dict]
+) -> dict:
     """The JSON body of a wake. ``session`` is the session id, ``handle`` the
-    session's current handle. ``items`` describe the messages, oldest first."""
+    session's current handle, ``harness`` the agent program of the session.
+    ``items`` describe the messages, oldest first."""
     return {
         "event": "wake",
         "account": account,
         "session": session,
         "handle": handle,
+        "harness": harness,
         "pending": len(items),
         "items": items[:MAX_ITEMS],
     }
+
+
+# The text in a webhook URL that the core replaces with the session's harness.
+HARNESS_PLACEHOLDER = "{harness}"
+
+
+def webhook_url(url: str, harness: str) -> str:
+    """The URL to POST a wake to: ``url`` with each ``{harness}`` replaced by
+    the quoted harness. The rest of the URL stays as written."""
+    return url.replace(HARNESS_PLACEHOLDER, quote(harness, safe=""))
 
 
 def done_detail(status: int | None, content: bytes) -> str | None:

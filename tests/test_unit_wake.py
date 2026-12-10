@@ -80,12 +80,40 @@ def test_retryable(status: int | None, expected: bool) -> None:
 
 def test_body_lists_at_most_max_items() -> None:
     items = [{"id": f"m{i}"} for i in range(wake.MAX_ITEMS + 3)]
-    payload = wake.body("bots", "run-42", "runner", items)
+    payload = wake.body("bots", "run-42", "runner", "agy", items)
     assert payload["event"] == "wake"
     assert payload["account"] == "bots" and payload["session"] == "run-42"
     assert payload["handle"] == "runner"
+    assert payload["harness"] == "agy"
     assert payload["pending"] == wake.MAX_ITEMS + 3
     assert payload["items"] == items[: wake.MAX_ITEMS]
+
+
+@pytest.mark.parametrize(
+    ("url", "harness", "expected"),
+    [
+        (
+            "https://h.example/v1/wake/{harness}",
+            "agy",
+            "https://h.example/v1/wake/agy",
+        ),
+        (
+            "https://h.example/v1/wake/claude-code",
+            "agy",
+            "https://h.example/v1/wake/claude-code",
+        ),
+        # Only {harness} is a placeholder: other text stays as written.
+        (
+            "https://h.example/{harness}?h={harness}&s={session}%20x",
+            "a.b_c-1",
+            "https://h.example/a.b_c-1?h=a.b_c-1&s={session}%20x",
+        ),
+        # The registry accepts only safe names, but the URL quotes any other.
+        ("https://h.example/{harness}", "a/b?c", "https://h.example/a%2Fb%3Fc"),
+    ],
+)
+def test_webhook_url(url: str, harness: str, expected: str) -> None:
+    assert wake.webhook_url(url, harness) == expected
 
 
 @pytest.mark.parametrize(

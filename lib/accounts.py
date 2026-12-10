@@ -213,6 +213,8 @@ class Webhook:
     docs/specs/2026-10-28-launcher-wake.md."""
 
     handle: str
+    # The core replaces "{harness}" in it with the session's harness at each
+    # wake.
     url: str
     # Sent as "Authorization: Bearer <key>". Empty means no Authorization header.
     key: str = field(default="", repr=False)

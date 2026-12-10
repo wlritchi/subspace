@@ -214,8 +214,13 @@ the session that holds that handle. An entry with no `handle` applies to each
 session in the account that holds a handle, if no entry names its handle. When a
 message at or above the session's threshold arrives for the session, and the
 session has had no connection for the grace time, the server POSTs a JSON body
-that names the session (`session`, `handle`) and lists the messages (ids,
-sender, context, level; not the text) to the URL. The agent then pulls as usual.
+that names the session (`session`, `handle`, `harness`) and lists the messages
+(ids, sender, context, level; not the text) to the URL. The agent then pulls as
+usual. The harness is the agent program that the client names at `register`,
+such as `agy`; it is `claude-code` if the client names none. The server replaces
+the text `{harness}` in `url` with the session's harness, so one account webhook
+can send each harness to its own path
+(`https://hyperspace.example/v1/wake/{harness}`).
 A burst gives one wake. Network errors, 5xx, and 429 are tried again three
 times. The server logs the `verdict`, `detail` or `message` of a JSON response.
 `list_agents` shows the session as wakeable. The key goes in

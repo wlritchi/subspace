@@ -25,6 +25,11 @@ _NAME_MIN = 2
 _NAME_MAX = 64
 _SESSION_ID_RE = re.compile(r"^[\x21-\x7e]{1,128}\Z")
 
+# The agent program of a session, for the wake. A value that is not valid
+# becomes the default, because a wrong harness must not stop a register.
+DEFAULT_HARNESS = "claude-code"
+_HARNESS_RE = re.compile(r"^[a-z0-9._-]{1,64}\Z")
+
 # A session id with this prefix names a session that attached by handle.
 HANDLE_SESSION_PREFIX = "@"
 
@@ -74,6 +79,7 @@ class SessionRecord:
     # ordinal that a wake covered.
     wake_sent_at: float = 0.0
     wake_covered: int = 0
+    harness: str = DEFAULT_HARNESS
 
     @property
     def account(self) -> str:
@@ -99,6 +105,7 @@ class SessionRecord:
             last_acked=float(data.get("last_acked", 0.0)),
             wake_sent_at=float(data.get("wake_sent_at", 0.0)),
             wake_covered=int(data.get("wake_covered", 0)),
+            harness=normalize_harness(data.get("harness")),
         )
 
 
@@ -117,6 +124,19 @@ def validate_session_id(session_id: str) -> None:
         raise InvalidSessionId(
             f"invalid session id {session_id!r}: must be 1-128 visible ASCII characters"
         )
+
+
+def is_valid_harness(value: object) -> bool:
+    """The harness goes into the wake URL, so a valid name has only safe
+    characters."""
+    return isinstance(value, str) and _HARNESS_RE.match(value) is not None
+
+
+def normalize_harness(value: object) -> str:
+    """``value`` if it is a valid harness name, else DEFAULT_HARNESS."""
+    return (
+        value if is_valid_harness(value) and isinstance(value, str) else DEFAULT_HARNESS
+    )
 
 
 def validate_name(name: str, what: str = "agent name") -> None:
@@ -323,6 +343,14 @@ class SessionRegistry:
         record.default_threshold = threshold
         self.persist(record)
         return record
+
+    def set_harness(self, key: str, harness: str) -> None:
+        """Set the session's harness. Write to disk only if it changed."""
+        record = self._by_key.get(key)
+        if record is None or record.harness == harness:
+            return
+        record.harness = harness
+        self.persist(record)
 
     def touch(self, key: str, now: float, *, persist: bool) -> None:
         """Set ``last_seen``. Write it to disk only if ``persist``."""

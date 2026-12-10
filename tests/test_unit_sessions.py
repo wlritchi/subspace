@@ -202,6 +202,44 @@ def test_persistence_round_trip(tmp_path: Path) -> None:
     assert loaded.get("default/plain").handle == ""
 
 
+@pytest.mark.parametrize(
+    "value", ["claude-code", "agy", "a.b_c-1", "x", "a" * 64, "0.9"]
+)
+def test_valid_harness(value: str) -> None:
+    assert s.normalize_harness(value) == value
+
+
+@pytest.mark.parametrize(
+    "value", [None, "", "Agy", "a/b", "a b", "a{b}", "a" * 65, "é", 7, ["agy"]]
+)
+def test_invalid_harness_is_the_default(value: object) -> None:
+    assert s.normalize_harness(value) == s.DEFAULT_HARNESS == "claude-code"
+
+
+def test_harness_round_trip(tmp_path: Path) -> None:
+    reg = s.SessionRegistry(tmp_path)
+    assert reg.ensure("default/a", 1.0).harness == "claude-code"
+    reg.set_harness("default/a", "agy")
+    assert s.SessionRegistry(tmp_path).get("default/a").harness == "agy"
+    # A later register with another harness replaces it.
+    reg.set_harness("default/a", "claude-code")
+    assert s.SessionRegistry(tmp_path).get("default/a").harness == "claude-code"
+    # No record: nothing to set.
+    reg.set_harness("default/none", "agy")
+    assert reg.get("default/none") is None
+
+
+def test_harness_of_old_or_bad_records_is_the_default(tmp_path: Path) -> None:
+    directory = tmp_path / "sessions"
+    for key, extra in (("default/old", {}), ("default/bad", {"harness": "a/b"})):
+        storage.atomic_write(
+            storage.key_path(directory, key), json.dumps({"key": key, **extra})
+        )
+    loaded = s.SessionRegistry(tmp_path)
+    assert loaded.get("default/old").harness == "claude-code"
+    assert loaded.get("default/bad").harness == "claude-code"
+
+
 def test_touch_without_persist_stays_in_memory(tmp_path: Path) -> None:
     reg = s.SessionRegistry(tmp_path)
     reg.ensure("default/s1", 1.0)

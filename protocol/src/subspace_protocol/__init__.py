@@ -336,10 +336,17 @@ class Register(TypedDict):
     A session id ``@<handle>`` attaches to the session that holds the handle,
     or to a new session with that id, which then takes the handle. ``None``
     detaches the connection.
+
+    ``harness`` names the agent program of the session, for example
+    ``"claude-code"`` or ``"agy"``: 1-64 characters in a-z, 0-9, ``.``, ``_``
+    and ``-``. The server puts it in the webhook wake. A new session with no
+    valid harness gets ``"claude-code"``. A register with no harness, or with
+    one that is not valid, keeps the harness that the session has.
     """
 
     type: Literal["register"]
     session_id: str | None
+    harness: NotRequired[str]
 
 
 class Ack(TypedDict):

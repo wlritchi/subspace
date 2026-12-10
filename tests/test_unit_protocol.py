@@ -38,3 +38,9 @@ def test_requests_carry_req_id_and_pushes_do_not() -> None:
         has_req_id = "req_id" in get_type_hints(frame)
         assert has_req_id == (literal not in no_reply), literal
     assert "req_id" not in get_type_hints(proto.Notify)
+
+
+def test_register_harness_is_optional() -> None:
+    # An old relay sends no harness, so the field must stay optional.
+    assert proto.Register.__optional_keys__ == {"harness"}
+    assert get_type_hints(proto.Register)["harness"] is str

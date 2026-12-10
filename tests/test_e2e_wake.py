@@ -544,3 +544,63 @@ def test_dm_by_session_id_across_accounts_wakes(tmp_path: Path, hooks: Hooks) ->
 
     with server_process(_core_env(core_port, tmp_path)):
         asyncio.run(scenario())
+
+
+async def _register_harness(client: WsClient, session_id: str, harness: object) -> None:
+    await client.send(
+        {"type": proto.REGISTER, "session_id": session_id, "harness": harness}
+    )
+    # register has no reply; a whoami round trip orders it.
+    await client.request({"type": proto.WHOAMI})
+
+
+def test_harness_in_wake_url_and_body(tmp_path: Path, hooks: Hooks) -> None:
+    """The core keeps the harness that each register names, also across a
+    restart, and puts it in the wake body and in place of ``{harness}`` in the
+    URL. A new session with no harness or a harness that is not valid gets
+    ``claude-code``. A later register with no harness keeps the harness."""
+    token, credential_id, digest = accounts.new_token()
+    base = f"http://127.0.0.1:{hooks.port}"
+    (tmp_path / "accounts.toml").write_text(
+        f'[[account]]\nid = "team"\n'
+        f'[[account.credential]]\nid = "{credential_id}"\n'
+        f'secret_sha256 = "{digest}"\n'
+        f'[[account.webhook]]\nurl = "{base}/hv/{{harness}}"\n'
+        f"grace_seconds = {GRACE}\n"
+    )
+    core_port = free_port()
+    env = _core_env(core_port, tmp_path)
+
+    async def first() -> None:
+        client = await WsClient.open(core_port, token)
+        await _register_harness(client, "hv-agy", "agy")
+        await client.register("hv-plain")  # no harness
+        await client.register("hv-agy")  # no harness: hv-agy stays agy
+        await _register_harness(client, "hv-bad", "Not/Valid")
+        await _register_harness(client, "hv-switch", "agy")
+        # A later register of the same session changes the harness.
+        await _register_harness(client, "hv-switch", "other.v2")
+        await client.close()
+
+    async def second() -> None:
+        warden = await WsClient.open(core_port, token)
+        await warden.register("hv-warden")
+        await asyncio.sleep(GRACE)
+        for session_id in ("hv-agy", "hv-plain", "hv-bad", "hv-switch"):
+            await _dm(warden, f"session:{session_id}", "wake up")
+        [agy] = await hooks.wait_for("/hv/agy", 1, 5.0)
+        assert agy["body"]["session"] == "hv-agy"
+        assert agy["body"]["harness"] == "agy"
+        default = await hooks.wait_for("/hv/claude-code", 2, 5.0)
+        assert {c["body"]["session"] for c in default} == {"hv-plain", "hv-bad"}
+        assert {c["body"]["harness"] for c in default} == {"claude-code"}
+        [switch] = await hooks.wait_for("/hv/other.v2", 1, 5.0)
+        assert switch["body"]["session"] == "hv-switch"
+        assert switch["body"]["harness"] == "other.v2"
+        await warden.close()
+
+    with server_process(env):
+        asyncio.run(first())
+    # The harness persists with the session record.
+    with server_process(env):
+        asyncio.run(second())

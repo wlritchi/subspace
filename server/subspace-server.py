@@ -1004,7 +1004,9 @@ async def _handle_register(conn: Connection, msg: dict) -> None:
     """Attach the connection to a session. A session id ``@<handle>`` attaches to
     the session with that id if it exists. If not, it attaches to the session
     that holds the handle in this account, or else to a new session with that
-    id, which then takes the handle."""
+    id, which then takes the handle. A valid ``harness`` in the frame replaces
+    the session's harness, for the wake. A missing or invalid one keeps it: a
+    gateway client of the session sends none."""
     session_id = msg.get("session_id") or None
     if session_id is None:
         await _detach(conn)
@@ -1020,14 +1022,24 @@ async def _handle_register(conn: Connection, msg: dict) -> None:
     except sessions.SessionError as exc:
         await _send(conn.ws, proto.ERROR, msg, error=str(exc))
         return
+    raw_harness = msg.get("harness")
+    harness = (
+        sessions.normalize_harness(raw_harness)
+        if sessions.is_valid_harness(raw_harness)
+        else None
+    )
     key = sessions.session_key(conn.account_id, session_id)
     if handle and SESSIONS.get(key) is None:
         holder = SESSIONS.by_handle(conn.account_id, handle)
         if holder is not None:
             await _attach(conn, holder.key, session_id)
+            if harness is not None:
+                SESSIONS.set_harness(holder.key, harness)
             return
     existed = SESSIONS.get(key) is not None
     await _attach(conn, key, session_id)
+    if harness is not None:
+        SESSIONS.set_harness(key, harness)
     # Only a new session takes the handle. An existing one keeps whatever handle
     # it has now, so a reconnect does not undo a rename or an unregister.
     if handle and not existed and SESSIONS.by_handle(conn.account_id, handle) is None:
@@ -1672,10 +1684,11 @@ async def _send_wake(
             return
         account, webhook = target
         session_id = sessions.split_key(key)[1]
+        url = wake.webhook_url(webhook.url, record.harness)
         # The URL can hold a secret: log only its host.
         where = (
             f"{record.handle or '(no handle)'}@{account.id} (session {session_id}, "
-            f"{httpx.URL(webhook.url).host})"
+            f"{httpx.URL(url).host})"
         )
         if delay:
             # Messages can have been acked or added during the delay.
@@ -1683,7 +1696,11 @@ async def _send_wake(
             if not items:
                 return
         body = wake.body(
-            account.id, session_id, record.handle, [item for _, item in items]
+            account.id,
+            session_id,
+            record.handle,
+            record.harness,
+            [item for _, item in items],
         )
         if (reopen := _reopen_request(items)) is not None:
             body["reopen"] = reopen
@@ -1692,7 +1709,7 @@ async def _send_wake(
         except accounts.AccountsError as exc:
             print(f"subspace: wake of {where} failed: {exc}", file=sys.stderr)
             break
-        status, content = await _post_webhook(webhook.url, bearer, body)
+        status, content = await _post_webhook(url, bearer, body)
         note = wake.response_note(content)
         suffix = f" ({note})" if note else ""
         if (detail := wake.done_detail(status, content)) is not None:
