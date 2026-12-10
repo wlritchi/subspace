@@ -25,6 +25,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 SESSION_ID_ENV_VAR = "CLAUDE_CODE_SESSION_ID"
@@ -316,12 +317,24 @@ def state_file_age(claude_pid: int) -> float | None:
     return max(0.0, time.time() - written)
 
 
+_resolver: Callable[[], tuple[str | None, str]] | None = None
+
+
+def set_resolver(resolver: Callable[[], tuple[str | None, str]] | None) -> None:
+    """Make `effective_session_id` return what `resolver` gives. A relay for a
+    harness other than Claude Code finds its session id in its own way."""
+    global _resolver
+    _resolver = resolver
+
+
 def effective_session_id() -> tuple[str | None, str]:
     """Resolve the best-known session id and a human-readable source label.
 
     State file (keyed by the Claude Code pid) wins over the env var, because on a
     resumed session the env var holds the stale temporary id.
     """
+    if _resolver is not None:
+        return _resolver()
     claude_pid = resolve_claude_pid()
     if claude_pid is not None:
         session_id = read_session(claude_pid)

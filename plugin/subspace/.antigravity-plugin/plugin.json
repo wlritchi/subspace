@@ -1,0 +1,9 @@
+{
+  "name": "subspace",
+  "displayName": "subspace",
+  "version": "0.1.0",
+  "description": "Connect each Antigravity CLI session to a subspace server: agent messages, PR updates, and scheduled callbacks arrive in the conversation on their own",
+  "author": {
+    "name": "wlritchi"
+  }
+}

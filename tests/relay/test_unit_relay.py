@@ -1138,7 +1138,7 @@ def test_claim_registers_a_new_session_and_discards_old_items(relay, monkeypatch
         items = await client.claim("new")
         assert items == []  # the old session's items are not this session's
         assert client._ws.sent == [
-            {"type": wsproto.REGISTER, "session_id": "new"},
+            {"type": wsproto.REGISTER, "session_id": "new", "harness": "claude-code"},
             {"type": wsproto.WHOAMI},
         ]
         assert client._registered_session == "new"
@@ -1193,7 +1193,9 @@ def test_session_watch_change_starts_a_hold_and_discards_items(relay, monkeypatc
             tg.cancel_scope.cancel()
 
     anyio.run(scenario)
-    assert client._ws.sent == [{"type": wsproto.REGISTER, "session_id": "new"}]
+    assert client._ws.sent == [
+        {"type": wsproto.REGISTER, "session_id": "new", "harness": "claude-code"}
+    ]
     assert client.holding
     assert client._pending_debounce == []
 
@@ -1697,7 +1699,9 @@ def test_expect_prompt_registers_a_new_session(relay, monkeypatch):
     client._pending_debounce = [_message("old1", "stale", "urgent")]
 
     anyio.run(client.expect_prompt, "new")
-    assert client._ws.sent == [{"type": wsproto.REGISTER, "session_id": "new"}]
+    assert client._ws.sent == [
+        {"type": wsproto.REGISTER, "session_id": "new", "harness": "claude-code"}
+    ]
     assert client._registered_session == "new"
     assert client.holding
     assert client._pending_debounce == []
@@ -1854,7 +1858,9 @@ def test_reconnect_under_a_new_session_is_a_session_change(relay, monkeypatch):
     async def scenario():
         client._ws.sent.clear()
         await client._register(client._ws, "B")  # what the reconnect does
-        assert client._ws.sent == [{"type": wsproto.REGISTER, "session_id": "B"}]
+        assert client._ws.sent == [
+            {"type": wsproto.REGISTER, "session_id": "B", "harness": "claude-code"}
+        ]
         assert client.holding
         assert client._claimed == [] and client._confirmed == {}
         assert client._ack_pending == set() and client._buffer == {}
@@ -1884,7 +1890,9 @@ def test_decline_with_a_new_session_registers_it_first(relay, monkeypatch):
         assert client._registered_session == "new"
         assert not client.holding
         assert client._pending_debounce == []
-        assert client._ws.sent == [{"type": wsproto.REGISTER, "session_id": "new"}]
+        assert client._ws.sent == [
+            {"type": wsproto.REGISTER, "session_id": "new", "harness": "claude-code"}
+        ]
         await client._flush_debounce()
 
     anyio.run(scenario)

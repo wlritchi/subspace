@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+# vim: filetype=python
+"""Give the route of this agy process to its subspace relay, so that the relay
+can send messages into the conversation while the session is idle.
+
+The agent runs this once with run_command, in agy's terminal sandbox. Only
+those shells get the address and the token of the agy process's local server
+(ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN). The script sends them to
+each relay socket in the plugin's data directory, because the process ids are
+not reliable in the sandbox. A relay takes the route only if the address is a
+port of its own agy process and the token works.
+
+It prints one line: "connected", or why no relay took the route. It never
+prints the token. stdlib only.
+"""
+
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+
+import agy_state  # noqa: E402
+
+# The relay checks the token with an agentapi call, which can take some time.
+REPLY_SECONDS = 40.0
+
+
+def offer(path: Path, address: str, token: str) -> tuple[bool, str]:
+    """Send the route to one relay. Returns whether it took the route, and
+    its reason."""
+    request = {"type": "route", "address": address, "token": token}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(REPLY_SECONDS)
+            conn.connect(str(path))
+            conn.sendall(json.dumps(request).encode() + b"\n")
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        return False, "a relay did not answer"
+    try:
+        reply = json.loads(data)
+    except ValueError:
+        return False, "a relay did not answer"
+    if not isinstance(reply, dict):
+        return False, "a relay did not answer"
+    return bool(reply.get("ok")), str(reply.get("detail") or "")
+
+
+def main() -> int:
+    address = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not address or not token:
+        print("not connected: this shell has no agy route; run it with run_command in agy")
+        return 1
+    data_dir = agy_state.plugin_data_dir(PLUGIN_ROOT)
+    if not agy_state.is_private_dir(data_dir):
+        print(f"not connected: {data_dir} is missing or not private to this user")
+        return 1
+    sockets = sorted(data_dir.glob("relay-*.sock"))
+    if not sockets:
+        print("not connected: no subspace relay runs")
+        return 1
+    reasons: list[str] = []
+    for path in sockets:
+        ok, detail = offer(path, address, token)
+        if ok:
+            print("connected")
+            return 0
+        if detail and detail not in reasons:
+            reasons.append(detail)
+    print("not connected: " + "; ".join(reasons or ["no relay took the route"]))
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

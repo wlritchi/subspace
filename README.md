@@ -13,8 +13,9 @@ credentials.
 - `lib/` — modules the server imports from `../lib`
 - `protocol/` — the `subspace-protocol` package: the wire protocol as typed
   definitions, for the server and its clients ([protocol/README.md](protocol/README.md))
-- `plugin/subspace/` — the Claude Code plugin: the stdio MCP relay (`mcp/`), its
-  hooks, and the modules they import (`lib/`). `.claude-plugin/marketplace.json`
+- `plugin/subspace/` — the Claude Code plugin, which is also the Antigravity CLI
+  (agy) plugin: the stdio MCP relay (`mcp/`), its hooks, and the modules they
+  import (`lib/`). `.claude-plugin/marketplace.json`
   makes this repository a plugin marketplace.
 - `scripts/` — one-off maintenance scripts
 - `tests/` — unit tests (`tests/relay/` for the plugin)
@@ -38,6 +39,23 @@ Without the flag, the agent gets its updates from the `catch_up` tool. A relay
 and a server on one machine need no setup. For a remote server, set the
 plugin's `server_url` and `token` options; see
 [server/README.md](server/README.md#the-relay).
+
+## Antigravity CLI (agy) plugin
+
+The same directory is also a plugin for the Antigravity CLI
+([spec](docs/specs/2026-12-10-agy-plugin.md)). agy copies the plugin at
+install, so install it again after an update:
+
+```bash
+agy plugin install <checkout>/plugin/subspace
+```
+
+Messages, PR updates and callbacks reach the agent as system messages, with no
+`catch_up` call. Once in each agy process, the agent runs
+`subspace-agy-connect` when the plugin asks; until then, items arrive at the
+next model call. A relay and a server on one machine need no setup. For a
+remote server, set `SUBSPACE_WS_URL` and `SUBSPACE_TOKEN` in the environment
+that agy starts in.
 
 ## Tests
 

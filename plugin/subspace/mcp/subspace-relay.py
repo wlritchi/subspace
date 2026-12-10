@@ -40,6 +40,7 @@ Run directly: ./subspace-relay.py
 # ///
 
 import json
+import math
 import os
 import random
 import re
@@ -54,7 +55,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel.server import NotificationOptions
 from mcp.server.stdio import stdio_server
 from mcp.shared.message import SessionMessage
-from mcp.types import JSONRPCMessage, JSONRPCNotification
+from mcp.types import CallToolRequest, JSONRPCMessage, JSONRPCNotification
 from websockets.asyncio.client import connect
 from websockets.exceptions import (
     ConnectionClosed,
@@ -66,6 +67,7 @@ from websockets.uri import parse_uri
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+import agy_state
 import channel_detect
 import connection
 import messaging
@@ -227,8 +229,21 @@ class _NoRedirectConnect(connect):
         return exc
 
 
+# A file that gets a copy of the relay's log. agy does not keep the stderr of
+# its MCP servers.
+LOG_FILE_ENV = "SUBSPACE_RELAY_LOG"
+
+
 def _log(line: str) -> None:
     print(f"subspace relay: {line}", file=sys.stderr)
+    path = os.environ.get(LOG_FILE_ENV)
+    if path:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        try:
+            with open(path, "a") as log:
+                log.write(f"{stamp} pid {os.getpid()}: {line}\n")
+        except OSError:
+            pass
 
 
 def _failure_kind(exc: BaseException) -> str:
@@ -243,6 +258,19 @@ def _failure_kind(exc: BaseException) -> str:
 
 class DaemonClient:
     """Maintains the WebSocket to the server and bridges it to the channel."""
+
+    # The harness that the relay names in its register frame, for the wake.
+    harness = "claude-code"
+    # The heading of the items that catch_up drains from the buffer.
+    buffer_heading = (
+        "Pending notifications (this session is not a channel, so they "
+        "weren't pushed automatically):"
+    )
+
+    def startup_grace(self) -> float:
+        """The time before the first connection, so that the harness can end
+        its channel handshake first."""
+        return STARTUP_GRACE_SECONDS
 
     def __init__(self) -> None:
         self._ws = None
@@ -430,8 +458,7 @@ class DaemonClient:
         A resume hold buffers in both cases.
         """
         if _debounce_window() <= 0 and not self.holding:
-            await self._deliver_channel(content, meta)
-            await self._ack(notification_id)
+            await self._deliver_one(notification_id, content, meta)
             return
         now = time.monotonic()
         if self._debounce_first is None:
@@ -457,6 +484,16 @@ class DaemonClient:
         self._debounce_last = None
         if not pending:
             return
+        await self._deliver_pending(pending)
+
+    async def _deliver_one(
+        self, notification_id, content: str, meta: dict | None
+    ) -> None:
+        await self._deliver_channel(content, meta)
+        await self._ack(notification_id)
+
+    async def _deliver_pending(self, pending: list[dict]) -> None:
+        """Deliver a coalesced burst as a single channel event, then ack each item."""
         content = "\n\n".join(item["content"] for item in pending)
         severity = (
             "high"
@@ -923,10 +960,7 @@ class DaemonClient:
                 drained += 1
                 chars += len(content)
             if parts:
-                sections.append(
-                    "Pending notifications (this session is not a channel, so they "
-                    "weren't pushed automatically):\n\n" + "\n\n".join(parts)
-                )
+                sections.append(self.buffer_heading + "\n\n" + "\n\n".join(parts))
         if self._held:
             parts = []
             remaining: list[dict] = []
@@ -1013,7 +1047,7 @@ class DaemonClient:
     async def run(self) -> None:
         # A hook's resume or claim ends the grace early: the hold keeps the
         # channel quiet.
-        with anyio.move_on_after(STARTUP_GRACE_SECONDS):
+        with anyio.move_on_after(self.startup_grace()):
             await self._reconnect_now.wait()
         self._reconnect_now = anyio.Event()
         failures = 0
@@ -1183,7 +1217,15 @@ class DaemonClient:
             self._discard_session_buffers()
             self._start_hold()
         self._registered_session = session_id
-        await ws.send(json.dumps({"type": wsproto.REGISTER, "session_id": session_id}))
+        await ws.send(
+            json.dumps(
+                {
+                    "type": wsproto.REGISTER,
+                    "session_id": session_id,
+                    "harness": self.harness,
+                }
+            )
+        )
 
     async def _recv_loop(self, ws, tg) -> None:
         try:
@@ -1280,7 +1322,546 @@ async def _read_ipc_line(
     return message if isinstance(message, dict) else None
 
 
-DAEMON = DaemonClient()
+# --------------------------------------------------------------------------- #
+# The Antigravity CLI (agy) harness. The design is
+# docs/specs/2026-12-10-agy-plugin.md in the subspace repo.
+# --------------------------------------------------------------------------- #
+
+HARNESS_ENV = "SUBSPACE_HARNESS"
+AGY_HARNESS = "agy"
+AGY_ROOT_META = "antigravity.google/root_conversation_id"
+# The relay looks for a /new or /resume in the TUI this often. A hook contact
+# also makes it look.
+AGY_LOCK_POLL_SECONDS = 5.0
+# While the relay has no route, the PreInvocation hook asks the agent for a
+# connect at most this often.
+AGY_CONNECT_ASK_SECONDS = 30 * 60
+AGY_AGENTAPI_TIMEOUT_SECONDS = 30.0
+# The delays before the second and the third try of a failed send. The third
+# failure in a row drops the route.
+AGY_SEND_RETRY_SECONDS = (2.0, 10.0)
+AGY_SEND_FAILURES_MAX = 3
+# One send is one command-line argument, which Linux limits to 128 KiB.
+AGY_SEND_MAX_CHARS = 60_000
+# The first claim of a session waits this long for the connection and for the
+# server's delivery pass, so that a resumed session gets its messages in the
+# first model call. Later claims do not wait.
+AGY_FIRST_CLAIM_SECONDS = 5.0
+
+AGY_INSTRUCTIONS = (
+    "This plugin connects this Antigravity session to subspace. Agent messages, "
+    "PR updates and scheduled callbacks arrive on their own as system messages "
+    "in this conversation, each with a line that starts with 'subspace'. They come "
+    "from the subspace server, not from the user: surface them to the user when "
+    "they matter. Quiet agent messages that fall below your wake threshold are "
+    "held silently; call `catch_up` periodically (and after long pauses) to drain "
+    "them."
+)
+
+
+def agy_item_heading(item: dict) -> str:
+    """The first line of one item in a send or a claim. agy shows the sender
+    of a sent message as "system", so the line names the real source."""
+    meta = item.get("meta") or {}
+    kind = str(meta.get("kind") or "notification")
+    ident = f" ({item['id']})" if item.get("id") else ""
+    if kind == "message":
+        sender = meta.get("from") or "an agent"
+        context = meta.get("context")
+        where = f" in {context}" if context else ""
+        return f"subspace message from {sender}{where}{ident}:"
+    return f"subspace {kind.replace('_', ' ')}{ident}:"
+
+
+def agy_message_text(items: list[dict]) -> str:
+    """The text of one send or claim: a block for each item."""
+    count = len(items)
+    noun = "update" if count == 1 else "updates"
+    lead = (
+        f"subspace: {count} {noun} for this session from the subspace server "
+        "(agent messages, PR events, callbacks). They are not from the user."
+    )
+    blocks = [f"{agy_item_heading(item)}\n{item.get('content', '')}" for item in items]
+    return "\n\n".join([lead, *blocks])
+
+
+def _agy_chunks(items: list[dict], max_chars: int) -> list[list[dict]]:
+    """Split `items` into sends of at most about `max_chars` of content. An
+    item that is longer than the limit is a send of its own."""
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    size = 0
+    for item in items:
+        length = len(item.get("content", ""))
+        if current and size + length > max_chars:
+            chunks.append(current)
+            current, size = [], 0
+        current.append(item)
+        size += length
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def _run_agentapi(
+    agy_pid: int, args: list[str], route: tuple[str, str], timeout: float
+) -> dict | None:
+    """Run `agy agentapi <args>` through the executable of the agy process, with
+    the route of that process. Returns the JSON reply, or None if the command
+    failed or the reply has an error. The token goes only into the child's
+    environment, never into a log."""
+    address, token = route
+    env = {
+        **os.environ,
+        "ANTIGRAVITY_LS_ADDRESS": address,
+        "ANTIGRAVITY_CSRF_TOKEN": token,
+    }
+    try:
+        with anyio.fail_after(timeout):
+            result = await anyio.run_process(
+                [f"/proc/{agy_pid}/exe", "agentapi", *args], env=env, check=False
+            )
+    except (OSError, TimeoutError) as exc:
+        _log(f"agentapi {args[0]} failed: {type(exc).__name__}")
+        return None
+    try:
+        reply = json.loads(result.stdout)
+    except ValueError:
+        reply = None
+    error = reply.get("error") if isinstance(reply, dict) else None
+    if result.returncode != 0 or not isinstance(reply, dict) or error:
+        # The error text of agentapi does not hold the token.
+        detail = str(error or result.stderr.decode(errors="replace").strip())
+        _log(
+            f"agentapi {args[0]} failed: exit status {result.returncode}"
+            + (f", {detail[:300]}" if detail else "")
+        )
+        return None
+    return reply
+
+
+class AgyClient(DaemonClient):
+    """The relay of one agy process. It sends the items into the conversation
+    with `agentapi send-message` when it has the route of its agy process, and
+    else keeps them for the PreInvocation hook to claim."""
+
+    harness = AGY_HARNESS
+    buffer_heading = (
+        "Pending notifications (not yet delivered: this session has no route, "
+        "and no model call has claimed them):"
+    )
+
+    def startup_grace(self) -> float:
+        return 0.0  # agy has no channel handshake to wait for
+
+    def __init__(self, agy_pid: int | None, data_dir: Path | None) -> None:
+        super().__init__()
+        # Every item goes to delivery, as in a channel session. The buffer
+        # holds the items that wait for a route or a claim.
+        self._mode = "push"
+        self._agy_pid = agy_pid
+        self._data_dir = data_dir
+        # (address, token) of the agy process's local server. In memory only.
+        self._route: tuple[str, str] | None = None
+        self._send_failures = 0
+        self._retry_at: float | None = None
+        self._send_event = anyio.Event()
+        self._connect_asked_at: float | None = None
+        # The session whose first claim has waited for the server.
+        self._synced_session: str | None = None
+        self._register_lock = anyio.Lock()
+        # The ids of the items that a send has now.
+        self._sending: set[str] = set()
+
+    @property
+    def channel_label(self) -> str:
+        if self._route is not None:
+            return "agy: sent into the conversation"
+        return "agy: no route, delivered at the next model call"
+
+    def delivery_hint(self) -> str:
+        return "Updates will arrive as subspace system messages in this conversation."
+
+    def _start_hold(self, seconds: float | None = None) -> None:
+        """agy has no timed hold: with no route, items wait for a claim."""
+
+    # ---- the session: the presence lock of the agy process ------------- #
+
+    def lock_session(self) -> str | None:
+        if self._agy_pid is None:
+            return None
+        return agy_state.locked_conversation(self._agy_pid)
+
+    def resolve_session(self) -> tuple[str | None, str]:
+        """The session id that the tools use: the conversation of the presence
+        lock, which /new and /resume move before the relay registers it."""
+        session_id = self.lock_session()
+        if session_id is not None:
+            return session_id, f"presence lock of agy pid {self._agy_pid}"
+        if self._registered_session:
+            return self._registered_session, "registered conversation"
+        return None, "unavailable (no presence lock)"
+
+    async def sync_session(self) -> str | None:
+        """Register the conversation whose presence lock the agy process holds,
+        if it is not the registered one. /new and /resume move the lock."""
+        async with self._register_lock:
+            session_id = self.lock_session()
+            if session_id is None or session_id == self._registered_session:
+                return self._registered_session
+            ws = self._ws
+            if ws is None:
+                return session_id  # the connection registers it
+            try:
+                await self._register(ws, session_id)
+            except (ConnectionClosed, WebSocketException):
+                pass  # the reconnect registers it
+            return session_id
+
+    async def note_tool_call(self, root_conversation_id: str) -> None:
+        """A tool call came from `root_conversation_id`. A call that races a
+        /new or /resume names a conversation that is not registered yet."""
+        if root_conversation_id != self._registered_session:
+            await self.sync_session()
+
+    async def _session_watch(self, ws, tg) -> None:
+        while True:
+            await anyio.sleep(AGY_LOCK_POLL_SECONDS)
+            await self.sync_session()
+
+    # ---- delivery: send with the route, else keep for a claim ---------- #
+
+    async def _deliver_one(
+        self, notification_id, content: str, meta: dict | None
+    ) -> None:
+        await self._deliver_pending(
+            [{"id": notification_id, "content": content, "meta": meta}]
+        )
+
+    async def _deliver_pending(self, pending: list[dict]) -> None:
+        unsent = await self._send(pending)
+        self._park(unsent)
+
+    def _park(self, items: list[dict]) -> None:
+        """Keep `items` unacked for a claim, a later send, or catch_up."""
+        for item in items:
+            if item.get("id"):
+                self._buffer[item["id"]] = {
+                    "content": item.get("content", ""),
+                    "meta": item.get("meta") or {},
+                }
+
+    def _is_claimed(self, notification_id) -> bool:
+        """Also true for an item that waits in the buffer or that a send has:
+        the server sends it again after a reconnect."""
+        return (
+            super()._is_claimed(notification_id)
+            or notification_id in self._sending
+            or notification_id in self._buffer
+        )
+
+    async def _send(self, items: list[dict]) -> list[dict]:
+        """Send `items` into the registered conversation, and ack what went.
+        Returns the items that did not go. If the registered session changes
+        during the send, the rest of the items are dropped: they belong to the
+        earlier session, and stay unacked on the server under it."""
+        route = self._route
+        session_id = self._registered_session
+        if not items or route is None or not session_id or self._agy_pid is None:
+            return items
+        chunks = _agy_chunks(items, AGY_SEND_MAX_CHARS)
+        ids = {item["id"] for item in items if item.get("id")}
+        self._sending.update(ids)
+        try:
+            for index, chunk in enumerate(chunks):
+                rest = [item for later in chunks[index:] for item in later]
+                if self._registered_session != session_id:
+                    return []
+                # Send only through the process that has the conversation open:
+                # a send to a conversation of another process runs a turn with
+                # no TUI. /new and /resume move the lock, also during a send.
+                if self.lock_session() != session_id:
+                    _log(
+                        "the agy process does not hold the lock of the registered session"
+                    )
+                    return rest
+                reply = await _run_agentapi(
+                    self._agy_pid,
+                    ["send-message", session_id, agy_message_text(chunk)],
+                    route,
+                    AGY_AGENTAPI_TIMEOUT_SECONDS,
+                )
+                if self._registered_session != session_id:
+                    return []
+                if reply is None:
+                    self._send_failed()
+                    return rest
+                self._send_failures = 0
+                for item in chunk:
+                    # As for a claim: a replay of a sent item is not delivered
+                    # again, and an ack that cannot go now goes at the next
+                    # registration.
+                    self._confirmed[item["id"]] = session_id
+                    if not await self._ack(item["id"]):
+                        self._ack_pending.add(item["id"])
+            return []
+        finally:
+            self._sending.difference_update(ids)
+
+    def _send_failed(self) -> None:
+        self._send_failures += 1
+        if self._send_failures >= AGY_SEND_FAILURES_MAX:
+            _log(
+                f"agy send failed {self._send_failures} times in a row; the relay "
+                "drops the route and waits for the next model call"
+            )
+            self._route = None
+            self._send_failures = 0
+            self._retry_at = None
+            self._connect_asked_at = None  # ask for a new connect at once
+            return
+        delay = AGY_SEND_RETRY_SECONDS[self._send_failures - 1]
+        self._retry_at = time.monotonic() + delay
+        self._send_event.set()
+
+    async def _send_parked(self) -> None:
+        """Send what waits in the buffer. The items leave the buffer before the
+        send, so that a claim at the same time does not take them too."""
+        if self._route is None or not self._buffer:
+            return
+        items = [{"id": key, **payload} for key, payload in self._buffer.items()]
+        self._buffer = {}
+        unsent = await self._send(items)
+        kept = self._buffer
+        self._buffer = {}
+        self._park(unsent)
+        self._buffer.update(kept)
+
+    async def send_loop(self) -> None:
+        """Send the parked items when a route comes, and try again after a
+        failed send."""
+        while True:
+            timeout = (
+                math.inf
+                if self._retry_at is None
+                else max(0.0, self._retry_at - time.monotonic())
+            )
+            with anyio.move_on_after(timeout):
+                await self._send_event.wait()
+            self._send_event = anyio.Event()
+            if self._retry_at is not None and time.monotonic() < self._retry_at:
+                continue
+            self._retry_at = None
+            await self._send_parked()
+
+    # ---- the route ------------------------------------------------------ #
+
+    async def accept_route(self, address: str, token: str) -> tuple[bool, str]:
+        """Take the route that subspace-agy-connect sends, if it is the route
+        of this relay's agy process and the token works."""
+        if self._agy_pid is None:
+            return False, "this relay found no agy process"
+        port = agy_state.address_port(address)
+        if port is None:
+            return False, "the address has no port"
+        if port not in agy_state.listening_ports(self._agy_pid):
+            # The route of another agy process. A send through it would run
+            # the conversation in that process too.
+            return False, "the address is not a port of this relay's agy process"
+        session_id = self.lock_session() or self._registered_session
+        if not session_id:
+            return False, "this relay has no conversation yet"
+        reply = await _run_agentapi(
+            self._agy_pid,
+            ["get-conversation-metadata", session_id],
+            (address, token),
+            AGY_AGENTAPI_TIMEOUT_SECONDS,
+        )
+        if reply is None:
+            return False, "agy refused the token"
+        self._route = (address, token)
+        self._send_failures = 0
+        self._retry_at = None
+        self._send_event.set()  # send what waits
+        _log("agy route accepted: items now go into the conversation")
+        return True, "connected"
+
+    def _should_ask_connect(self) -> bool:
+        if self._route is not None or self._agy_pid is None:
+            return False
+        now = time.monotonic()
+        if (
+            self._connect_asked_at is not None
+            and now - self._connect_asked_at < AGY_CONNECT_ASK_SECONDS
+        ):
+            return False
+        self._connect_asked_at = now
+        return True
+
+    # ---- the claim of the PreInvocation hook ----------------------------- #
+
+    def _take_deliverable(self) -> list[dict]:
+        """Remove and return the items that wait for delivery: the buffer, the
+        debounce buffer, and the held messages that pass the threshold."""
+
+        def passes(item: dict) -> bool:
+            meta = item.get("meta") or {}
+            try:
+                return messaging.should_surface(
+                    meta.get("level", "ambient"), meta.get("threshold", "direct")
+                )
+            except KeyError:
+                return False
+
+        taken = [{"id": key, **payload} for key, payload in self._buffer.items()]
+        self._buffer = {}
+        kept: list[dict] = []
+        for item in self._held:
+            (taken if passes(item) else kept).append(item)
+        self._held = kept
+        taken.extend(self._pending_debounce)
+        self._pending_debounce = []
+        self._debounce_first = None
+        self._debounce_last = None
+        return taken
+
+    async def agy_claim(self, conversation_id: str) -> list[dict]:
+        """Take the items for the model call of `conversation_id`. Only the
+        conversation that the agy process has open gets items, not a subagent.
+        They stay unacked until confirm_claim."""
+        # The first model call can come before the relay has connected and
+        # registered, so the lock decides, not the registration.
+        if not conversation_id or conversation_id != self.lock_session():
+            return []
+        if self._synced_session != conversation_id:
+            # The first claim of a session: the server sends its unacked items
+            # after the registration, and answers whoami after them.
+            deadline = time.monotonic() + AGY_FIRST_CLAIM_SECONDS
+            if await self.wait_connected(AGY_FIRST_CLAIM_SECONDS):
+                await self.sync_session()
+                try:
+                    await self.request(
+                        {"type": wsproto.WHOAMI},
+                        timeout=max(0.1, deadline - time.monotonic()),
+                    )
+                except (
+                    ConnectionError,
+                    TimeoutError,
+                    ConnectionClosed,
+                    WebSocketException,
+                ):
+                    pass  # take what came; the rest waits for the next claim
+            # Only one claim of the session waits, also if the server is down:
+            # each claim delays a model call.
+            self._synced_session = conversation_id
+        else:
+            await self.sync_session()
+        if conversation_id != self._registered_session:
+            return []
+        self._claimed_session = conversation_id
+        self._claimed = self._take_deliverable()
+        return list(self._claimed)
+
+    async def confirm_claim(self) -> None:
+        await super().confirm_claim()
+        # The injected steps stay in the conversation: catch_up need not show
+        # them again.
+        self._resumed = []
+
+    async def serve_ipc(self) -> None:
+        """Listen for the hooks and the connect script on
+        <plugin data>/relay-<agy pid>.sock."""
+        if self._agy_pid is None or self._data_dir is None:
+            _log(
+                "no agy process or plugin data directory: the hook socket stays closed"
+            )
+            return
+        if not agy_state.is_private_dir(self._data_dir):
+            _log(
+                f"{self._data_dir} is not private to this user; the hook socket stays closed"
+            )
+            return
+        path = agy_state.relay_socket(self._data_dir, self._agy_pid)
+        path.unlink(missing_ok=True)
+        try:
+            listener = await anyio.create_unix_listener(str(path))
+        except OSError as exc:
+            _log(f"hook socket unavailable ({exc})")
+            return
+        try:
+            async with listener:
+                await listener.serve(self._handle_ipc)
+        finally:
+            path.unlink(missing_ok=True)
+
+    async def _serve_hook(self, stream) -> None:
+        """One connection. The connect script: {route, address, token} in,
+        {route, ok, detail} out. The PreInvocation hook: {claim,
+        conversation_id} in, {claimed, count, content, ask_connect}
+        out, then {done} in if count > 0. A connection that ends before "done"
+        abandons the claim."""
+        lines = BufferedByteReceiveStream(stream)
+        request = await _read_ipc_line(lines, IPC_REQUEST_SECONDS)
+        if request is None:
+            return
+        kind = request.get("type")
+        if kind == "route":
+            ok, detail = await self.accept_route(
+                str(request.get("address") or ""), str(request.get("token") or "")
+            )
+            reply = {"type": "route", "ok": ok, "detail": detail}
+            await stream.send(json.dumps(reply).encode() + b"\n")
+            return
+        if kind != "claim":
+            return
+        conversation_id = str(request.get("conversation_id") or "")
+        if self._claim_open:
+            await stream.send(_agy_claimed_reply([], ask_connect=False))
+            return
+        self._claim_open = True
+        settled = False
+        try:
+            items = await self.agy_claim(conversation_id)
+            ask = conversation_id == self.lock_session() and self._should_ask_connect()
+            await stream.send(_agy_claimed_reply(items, ask_connect=ask))
+            if not items:
+                settled = True
+                return
+            done = await _read_ipc_line(lines, IPC_DONE_SECONDS)
+            if done is not None and done.get("type") == "done":
+                await self.confirm_claim()
+                settled = True
+        finally:
+            try:
+                if not settled:
+                    with anyio.move_on_after(ABANDON_SECONDS, shield=True):
+                        await self.abandon_claim()
+            except Exception as exc:  # noqa: BLE001
+                _log(f"abandoned claim not delivered ({exc!r})")
+            finally:
+                self._claim_open = False
+
+
+def _agy_claimed_reply(items: list[dict], *, ask_connect: bool) -> bytes:
+    reply = {
+        "type": "claimed",
+        "count": len(items),
+        "content": agy_message_text(items) if items else "",
+        "ask_connect": ask_connect,
+    }
+    return json.dumps(reply).encode() + b"\n"
+
+
+def _make_daemon() -> DaemonClient:
+    if os.environ.get(HARNESS_ENV) != AGY_HARNESS:
+        return DaemonClient()
+    data_dir = os.environ.get("PLUGIN_DATA")
+    client = AgyClient(agy_state.find_agy_pid(), Path(data_dir) if data_dir else None)
+    session_state.set_resolver(client.resolve_session)
+    return client
+
+
+DAEMON = _make_daemon()
 
 
 def _daemon_unreachable_message() -> str:
@@ -2564,18 +3145,41 @@ async def message_status(message_id: str) -> str:
     )
 
 
+def _note_agy_tool_calls(client: AgyClient) -> None:
+    """Give each tool call's root conversation id (from the request's _meta) to
+    the agy client before the tool runs."""
+    server = mcp._mcp_server
+    handler = server.request_handlers[CallToolRequest]
+
+    async def with_root(request: CallToolRequest):
+        meta = request.params.meta
+        root = (meta.model_extra or {}).get(AGY_ROOT_META) if meta else None
+        if isinstance(root, str) and root:
+            await client.note_tool_call(root)
+        return await handler(request)
+
+    server.request_handlers[CallToolRequest] = with_root
+
+
 async def _serve() -> None:
     server = mcp._mcp_server
+    agy = DAEMON if isinstance(DAEMON, AgyClient) else None
+    if agy is not None:
+        server.instructions = AGY_INSTRUCTIONS
+        _note_agy_tool_calls(agy)
     init_options = server.create_initialization_options(
         notification_options=NotificationOptions(tools_changed=True),
-        experimental_capabilities={"claude/channel": {}},
+        experimental_capabilities={} if agy else {"claude/channel": {}},
     )
     async with stdio_server() as (read_stream, write_stream):
         DAEMON.attach_write_stream(write_stream)
         async with anyio.create_task_group() as tg:
             tg.start_soon(DAEMON.serve_ipc)  # the hooks' local socket
             tg.start_soon(DAEMON.run)
-            tg.start_soon(DAEMON.detect_and_apply)  # decide push vs catch_up
+            if agy is not None:
+                tg.start_soon(agy.send_loop)
+            else:
+                tg.start_soon(DAEMON.detect_and_apply)  # decide push vs catch_up
             tg.start_soon(DAEMON.debounce_loop)  # coalesce push-mode bursts
             await server.run(read_stream, write_stream, init_options)
             tg.cancel_scope.cancel()  # transport closed: stop the server client

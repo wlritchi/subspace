@@ -1,0 +1,829 @@
+# vim: filetype=python
+"""Unit tests for the Antigravity CLI (agy) side of the plugin: the /proc
+lookups of agy_state, the relay's agy delivery (route, send, claim), the agy
+hooks, and the connect script. The design is
+docs/specs/2026-12-10-agy-plugin.md."""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import tempfile
+from pathlib import Path
+
+import anyio
+import pytest
+from anyio.streams.buffered import BufferedByteReceiveStream
+
+import agy_state
+import session_state
+import wsproto
+
+PLUGIN = Path(__file__).resolve().parents[2] / "plugin" / "subspace"
+RELAY = PLUGIN / "mcp" / "subspace-relay.py"
+AGY_PID = 4100
+CONV = "29d5a2b4-d07d-45ab-9ff9-e8c3db843099"
+
+
+def _load(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+pre_invocation = _load("agy_pre_invocation", PLUGIN / "hooks" / "agy-pre-invocation.py")
+pre_tool_use = _load("agy_pre_tool_use", PLUGIN / "hooks" / "agy-pre-tool-use.py")
+connect = _load("subspace_agy_connect", PLUGIN / "bin" / "subspace-agy-connect")
+
+
+@pytest.fixture
+def relay():
+    module = _load("subspace_relay_agy", RELAY)
+    yield module
+    session_state.set_resolver(None)
+
+
+# --------------------------------------------------------------------------- #
+# agy_state: fixture /proc trees
+# --------------------------------------------------------------------------- #
+
+
+def _proc_entry(
+    proc: Path, pid: int, ppid: int, exe: str, comm: str, start_ticks: int = 100
+) -> None:
+    directory = proc / str(pid)
+    directory.mkdir(parents=True)
+    (directory / "status").write_text(f"Name:\t{comm}\nPPid:\t{ppid}\n")
+    (directory / "comm").write_text(comm + "\n")
+    (directory / "exe").symlink_to(exe)
+    fields = ["S", str(ppid)] + ["0"] * 17 + [str(start_ticks)] + ["0"] * 5
+    (directory / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n")
+
+
+def test_find_agy_pid_walks_up_to_the_agy_process(tmp_path):
+    _proc_entry(tmp_path, AGY_PID, 1, "/usr/bin/agy", "agy")
+    _proc_entry(tmp_path, 4200, AGY_PID, "/usr/bin/uv", "uv")
+    _proc_entry(tmp_path, 4300, 4200, "/usr/bin/python3.13", "python3")
+    assert agy_state.find_agy_pid(4300, tmp_path) == AGY_PID
+
+
+def test_find_agy_pid_knows_a_replaced_executable(tmp_path):
+    _proc_entry(tmp_path, AGY_PID, 1, "/opt/agybin/agy (deleted)", "agy-worker")
+    _proc_entry(tmp_path, 4300, AGY_PID, "/usr/bin/python3", "python3")
+    assert agy_state.find_agy_pid(4300, tmp_path) == AGY_PID
+
+
+def test_find_agy_pid_without_agy_is_none(tmp_path):
+    _proc_entry(tmp_path, 4200, 1, "/usr/bin/claude", "claude")
+    _proc_entry(tmp_path, 4300, 4200, "/usr/bin/python3", "python3")
+    assert agy_state.find_agy_pid(4300, tmp_path) is None
+
+
+def _presence(tmp_path: Path, *conversations: str) -> tuple[Path, dict[str, int]]:
+    presence = tmp_path / "presence"
+    presence.mkdir()
+    inodes = {}
+    for conversation in conversations:
+        path = presence / f"{conversation}.lock"
+        path.touch()
+        inodes[conversation] = path.stat().st_ino
+    return presence, inodes
+
+
+def test_locked_conversation_matches_the_flock_by_inode(tmp_path):
+    presence, inodes = _presence(tmp_path, "old", CONV, "other")
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    # The device fields do not match the files: only the inode counts.
+    (proc / "locks").write_text(
+        f"1: POSIX  ADVISORY  WRITE {AGY_PID} 00:26:{inodes['old']} 0 EOF\n"
+        f"2: FLOCK  ADVISORY  WRITE {AGY_PID} 00:26:{inodes[CONV]} 0 EOF\n"
+        f"3: FLOCK  ADVISORY  WRITE 999 00:26:{inodes['other']} 0 EOF\n"
+        f"3: -> FLOCK  ADVISORY  WRITE {AGY_PID} 00:26:{inodes['other']} 0 EOF\n"
+    )
+    assert agy_state.locked_conversation(AGY_PID, presence, proc) == CONV
+
+
+def test_locked_conversation_is_none_with_no_lock_or_two_locks(tmp_path):
+    presence, inodes = _presence(tmp_path, "a", "b")
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "locks").write_text("")
+    assert agy_state.locked_conversation(AGY_PID, presence, proc) is None
+    (proc / "locks").write_text(
+        f"1: FLOCK  ADVISORY  WRITE {AGY_PID} 00:26:{inodes['a']} 0 EOF\n"
+        f"2: FLOCK  ADVISORY  WRITE {AGY_PID} 00:26:{inodes['b']} 0 EOF\n"
+    )
+    assert agy_state.locked_conversations(AGY_PID, presence, proc) == ["a", "b"]
+    assert agy_state.locked_conversation(AGY_PID, presence, proc) is None
+
+
+def _tcp_table(rows: list[tuple[int, str, int]]) -> str:
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    lines = [
+        f"   {n}: 0100007F:{port:04X} 00000000:0000 {state} 00000000:00000000 "
+        f"00:00000000 00000000  1000        0 {inode} 1 0000000000000000 100 0 0 10 0"
+        for n, (port, state, inode) in enumerate(rows)
+    ]
+    return header + "\n".join(lines) + "\n"
+
+
+def test_listening_ports_are_the_listening_sockets_of_the_process(tmp_path):
+    fd = tmp_path / str(AGY_PID) / "fd"
+    fd.mkdir(parents=True)
+    (fd / "13").symlink_to("socket:[5551]")
+    (fd / "15").symlink_to("socket:[5552]")
+    (fd / "16").symlink_to("socket:[5553]")
+    (fd / "3").symlink_to("/dev/null")
+    net = tmp_path / str(AGY_PID) / "net"
+    net.mkdir()
+    (net / "tcp").write_text(
+        _tcp_table(
+            [
+                (39107, "0A", 5552),  # listening, ours
+                (36483, "0A", 5551),  # listening, ours
+                (40000, "01", 5553),  # established, ours
+                (41000, "0A", 9999),  # listening, another process
+            ]
+        )
+    )
+    (net / "tcp6").write_text(_tcp_table([]))
+    assert agy_state.listening_ports(AGY_PID, tmp_path) == {39107, 36483}
+
+
+@pytest.mark.parametrize(
+    ("address", "port"),
+    [
+        ("localhost:39107", 39107),
+        ("127.0.0.1:1", 1),
+        ("[::1]:39107", 39107),
+        ("localhost", None),
+        ("localhost:0", None),
+        ("localhost:70000", None),
+        ("localhost:x1", None),
+    ],
+)
+def test_address_port(address, port):
+    assert agy_state.address_port(address) == port
+
+
+def test_process_age(tmp_path):
+    _proc_entry(tmp_path, AGY_PID, 1, "/usr/bin/agy", "agy", start_ticks=0)
+    (tmp_path / "uptime").write_text("123.5 456.0\n")
+    assert agy_state.process_age(AGY_PID, tmp_path) == pytest.approx(123.5)
+
+
+def test_is_private_dir(tmp_path):
+    private = tmp_path / "p"
+    private.mkdir(mode=0o700)
+    shared = tmp_path / "s"
+    shared.mkdir(mode=0o755)
+    shared.chmod(0o755)
+    assert agy_state.is_private_dir(private)
+    assert not agy_state.is_private_dir(shared)
+    assert not agy_state.is_private_dir(tmp_path / "missing")
+
+
+# --------------------------------------------------------------------------- #
+# The relay's agy delivery
+# --------------------------------------------------------------------------- #
+
+
+class _FakeWs:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(json.loads(raw))
+
+
+class _Agentapi:
+    """Stands in for `agy agentapi`: records the calls, and answers with the
+    next result of `results` (True: success)."""
+
+    def __init__(self, results: list[bool] | None = None) -> None:
+        self.calls: list[tuple[list[str], tuple[str, str]]] = []
+        self.results = list(results or [])
+
+    async def __call__(self, agy_pid, args, route, timeout):
+        self.calls.append((list(args), route))
+        ok = self.results.pop(0) if self.results else True
+        return {"response": {}} if ok else None
+
+
+def _agy_client(relay, monkeypatch, *, data_dir: Path | None = None, lock=CONV):
+    monkeypatch.setenv("NOTIFICATIONS_DEBOUNCE_SECONDS", "0")
+    client = relay.AgyClient(AGY_PID, data_dir)
+    client._ws = _FakeWs()
+    client._registered_session = CONV
+    client._synced_session = CONV
+    acked: list[str] = []
+
+    async def fake_ack(notification_id):
+        acked.append(notification_id)
+        return True
+
+    async def fake_request(payload, *, timeout=0.0):
+        client._ws.sent.append(payload)
+        return {"type": wsproto.WHOAMI_RESULT, "session_id": CONV}
+
+    client._ack = fake_ack
+    client.request = fake_request
+    state = {"lock": lock}
+    monkeypatch.setattr(
+        relay.agy_state, "locked_conversation", lambda pid: state["lock"]
+    )
+    monkeypatch.setattr(relay.agy_state, "listening_ports", lambda pid: {39107})
+    agentapi = _Agentapi()
+    monkeypatch.setattr(relay, "_run_agentapi", agentapi)
+    return client, acked, agentapi, state
+
+
+def _message(nid: str, content: str, level: str, threshold: str = "direct") -> dict:
+    return {
+        "id": nid,
+        "content": content,
+        "meta": {
+            "kind": "message",
+            "from": "reviewer",
+            "context": "#ops",
+            "level": level,
+            "threshold": threshold,
+        },
+    }
+
+
+def test_agy_client_registers_with_the_agy_harness(relay, monkeypatch):
+    client, *_ = _agy_client(relay, monkeypatch)
+    client._registered_session = None
+
+    anyio.run(client._register, client._ws, CONV)
+    assert client._ws.sent == [
+        {"type": wsproto.REGISTER, "session_id": CONV, "harness": "agy"}
+    ]
+
+
+def test_route_from_another_process_is_refused(relay, monkeypatch):
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch)
+
+    ok, detail = anyio.run(client.accept_route, "localhost:41000", "tok")
+    assert not ok
+    assert "not a port of this relay's agy process" in detail
+    assert client._route is None
+    assert agentapi.calls == []  # refused before the token is tried
+
+
+def test_route_with_a_bad_token_is_refused(relay, monkeypatch):
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch)
+    agentapi.results = [False]
+
+    ok, detail = anyio.run(client.accept_route, "localhost:39107", "bad")
+    assert not ok
+    assert detail == "agy refused the token"
+    assert client._route is None
+    assert agentapi.calls == [
+        (["get-conversation-metadata", CONV], ("localhost:39107", "bad"))
+    ]
+
+
+def test_route_is_taken_and_parked_items_go_out(relay, monkeypatch):
+    client, acked, agentapi, _ = _agy_client(relay, monkeypatch)
+
+    async def scenario():
+        await client._enqueue_push("p1", "check failed", {"kind": "pr_check"})
+        assert acked == []  # no route: parked
+        assert list(client._buffer) == ["p1"]
+        ok, _ = await client.accept_route("localhost:39107", "tok")
+        assert ok
+        await client._send_parked()
+
+    anyio.run(scenario)
+    assert acked == ["p1"]
+    assert client._buffer == {}
+    args, route = agentapi.calls[-1]
+    assert route == ("localhost:39107", "tok")
+    assert args[:2] == ["send-message", CONV]
+    assert "subspace pr check (p1):\ncheck failed" in args[2]
+
+
+def test_send_goes_only_while_the_process_holds_the_lock(relay, monkeypatch):
+    client, acked, agentapi, state = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "tok")
+    state["lock"] = "another-conversation"  # a /new that the relay has not seen
+
+    async def scenario():
+        await client._enqueue_push("p1", "event", {"kind": "pr_check"})
+
+    anyio.run(scenario)
+    assert agentapi.calls == []
+    assert acked == []
+    assert list(client._buffer) == ["p1"]
+
+
+def test_three_send_failures_drop_the_route(relay, monkeypatch):
+    client, acked, agentapi, _ = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "tok")
+    client._connect_asked_at = 1.0
+    agentapi.results = [False, False, False]
+
+    async def scenario():
+        await client._enqueue_push("p1", "event", {"kind": "pr_check"})
+        assert client._route is not None and client._retry_at is not None
+        await client._send_parked()
+        assert client._route is not None
+        await client._send_parked()
+
+    anyio.run(scenario)
+    assert len(agentapi.calls) == 3
+    assert client._route is None
+    assert client._connect_asked_at is None  # the next model call asks again
+    assert acked == []
+    assert list(client._buffer) == ["p1"]  # kept for a claim
+
+
+def test_a_success_resets_the_failure_count(relay, monkeypatch):
+    client, acked, agentapi, _ = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "tok")
+    agentapi.results = [False, False, True, False, False]
+
+    async def scenario():
+        await client._enqueue_push("p1", "one", {"kind": "pr_check"})
+        await client._send_parked()
+        await client._send_parked()  # third try works
+        await client._enqueue_push("p2", "two", {"kind": "pr_check"})
+        await client._send_parked()
+
+    anyio.run(scenario)
+    assert acked == ["p1"]
+    assert client._route is not None  # two failures in a row, not three
+
+
+def test_large_bursts_are_split_into_several_sends(relay, monkeypatch):
+    client, acked, agentapi, _ = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "tok")
+    monkeypatch.setattr(relay, "AGY_SEND_MAX_CHARS", 10)
+    items = [
+        {"id": "a", "content": "x" * 8, "meta": {}},
+        {"id": "b", "content": "y" * 8, "meta": {}},
+        {"id": "c", "content": "z" * 30, "meta": {}},
+    ]
+
+    anyio.run(client._deliver_pending, items)
+    assert [len(call[0]) for call in agentapi.calls] == [3, 3, 3]
+    assert acked == ["a", "b", "c"]
+
+
+def test_message_text_names_the_source_of_each_item(relay):
+    text = relay.agy_message_text(
+        [
+            _message("msg:1", "#3 [#ops] reviewer: hi (→ you)", "direct"),
+            {"id": "cb:2", "content": "time is up", "meta": {"kind": "callback"}},
+        ]
+    )
+    assert text.startswith("subspace: 2 updates for this session")
+    assert "not from the user" in text
+    assert (
+        "subspace message from reviewer in #ops (msg:1):\n#3 [#ops] reviewer: hi (→ you)"
+        in text
+    )
+    assert "subspace callback (cb:2):\ntime is up" in text
+
+
+def test_resolver_gives_the_lock_conversation_to_the_tools(relay, monkeypatch):
+    client, *_ = _agy_client(relay, monkeypatch, lock="new-conversation")
+    session_state.set_resolver(client.resolve_session)
+    session_id, source = session_state.effective_session_id()
+    assert session_id == "new-conversation"
+    assert f"agy pid {AGY_PID}" in source
+
+
+def test_lock_change_registers_the_new_conversation(relay, monkeypatch):
+    client, _, _, state = _agy_client(relay, monkeypatch)
+    client._held = [_message("m1", "old session item", "ambient")]
+    state["lock"] = "after-new"
+
+    anyio.run(client.note_tool_call, "after-new")
+    assert client._registered_session == "after-new"
+    assert client._ws.sent[-1] == {
+        "type": wsproto.REGISTER,
+        "session_id": "after-new",
+        "harness": "agy",
+    }
+    assert client._held == []  # the earlier session's items stay on the server
+    assert not client.holding  # agy has no timed hold
+
+
+# --------------------------------------------------------------------------- #
+# The IPC: claim, done, and the connect script's route
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def data_dir():
+    # Unix socket paths are limited to about 100 bytes.
+    directory = Path(tempfile.mkdtemp(prefix="agy-"))
+    directory.chmod(0o700)
+    yield directory
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+async def _claim(path: Path, conversation_id: str, *, done: bool) -> dict:
+    async with await anyio.connect_unix(str(path)) as stream:
+        request = {"type": "claim", "conversation_id": conversation_id}
+        await stream.send(json.dumps(request).encode() + b"\n")
+        lines = BufferedByteReceiveStream(stream)
+        reply = json.loads(await lines.receive_until(b"\n", 1 << 20))
+        if done and reply.get("count"):
+            await stream.send(b'{"type": "done"}\n')
+            await anyio.sleep(0.1)  # let the relay read it before the close
+        return reply
+
+
+async def _wait_for(path: Path) -> None:
+    with anyio.fail_after(5.0):
+        while not path.exists():
+            await anyio.sleep(0.02)
+
+
+def _serve(client, scenario):
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(client.serve_ipc)
+            await _wait_for(agy_state.relay_socket(client._data_dir, AGY_PID))
+            await scenario()
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+
+
+def test_claim_then_done_acks(relay, monkeypatch, data_dir):
+    client, acked, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._connect_asked_at = None
+    client._buffer = {"p1": {"content": "check failed", "meta": {"kind": "pr_check"}}}
+    client._held = [
+        _message("m1", "fyi thing", "ambient"),
+        _message("m2", "@you direct", "direct"),
+    ]
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        reply = await _claim(path, CONV, done=True)
+        assert reply["type"] == "claimed"
+        assert reply["count"] == 2
+        assert "check failed" in reply["content"]
+        assert "@you direct" in reply["content"]
+        assert reply["ask_connect"] is True  # no route yet
+
+    _serve(client, scenario)
+    assert sorted(acked) == ["m2", "p1"]
+    assert [item["id"] for item in client._held] == ["m1"]  # under the threshold
+    assert client._buffer == {}
+    assert client._resumed == []
+    assert not path.exists()  # removed on shutdown
+
+
+def test_claim_without_done_keeps_the_items(relay, monkeypatch, data_dir):
+    client, acked, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._buffer = {"p1": {"content": "check failed", "meta": {"kind": "pr_check"}}}
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        reply = await _claim(path, CONV, done=False)
+        assert reply["count"] == 1
+        await anyio.sleep(0.1)
+        again = await _claim(path, CONV, done=False)
+        assert again["count"] == 1  # the next model call gets it again
+
+    _serve(client, scenario)
+    assert acked == []
+    assert list(client._buffer) == ["p1"]
+
+
+def test_claim_for_another_conversation_gets_nothing(relay, monkeypatch, data_dir):
+    client, acked, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._buffer = {"p1": {"content": "check failed", "meta": {"kind": "pr_check"}}}
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        reply = await _claim(path, "subagent-conversation", done=True)
+        assert reply == {
+            "type": "claimed",
+            "count": 0,
+            "content": "",
+            "ask_connect": False,
+        }
+
+    _serve(client, scenario)
+    assert acked == []
+    assert list(client._buffer) == ["p1"]
+
+
+def test_connect_is_asked_once_per_interval(relay, monkeypatch, data_dir):
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        first = await _claim(path, CONV, done=True)
+        second = await _claim(path, CONV, done=True)
+        assert first["ask_connect"] is True
+        assert second["ask_connect"] is False
+
+    _serve(client, scenario)
+
+
+def test_first_claim_of_a_session_asks_the_server_first(relay, monkeypatch, data_dir):
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._synced_session = None
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        await _claim(path, CONV, done=True)
+        await _claim(path, CONV, done=True)
+
+    _serve(client, scenario)
+    assert client._ws.sent == [{"type": wsproto.WHOAMI}]  # once per session
+
+
+def test_relay_refuses_a_data_dir_that_is_not_private(relay, monkeypatch, data_dir):
+    data_dir.chmod(0o755)
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    anyio.run(client.serve_ipc)
+    assert not agy_state.relay_socket(data_dir, AGY_PID).exists()
+
+
+def test_connect_script_gives_the_route(relay, monkeypatch, data_dir):
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+    stale = data_dir / "relay-1.sock"  # a relay that ended without cleanup
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(stale))
+    monkeypatch.setattr(connect.agy_state, "plugin_data_dir", lambda root: data_dir)
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:39107")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "tok")
+    results: list[int] = []
+
+    async def scenario():
+        results.append(await anyio.to_thread.run_sync(connect.main))
+
+    _serve(client, scenario)
+    assert results == [0]
+    assert client._route == ("localhost:39107", "tok")
+    assert agentapi.calls[0][0] == ["get-conversation-metadata", CONV]
+    assert path.exists() is False
+
+
+def test_connect_script_without_a_route(monkeypatch, capsys):
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    assert connect.main() == 1
+    assert "no agy route" in capsys.readouterr().out
+
+
+def test_connect_script_reports_a_refusal(relay, monkeypatch, data_dir, capsys):
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    monkeypatch.setattr(connect.agy_state, "plugin_data_dir", lambda root: data_dir)
+    monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:41000")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "secret-token")
+    results: list[int] = []
+
+    async def scenario():
+        results.append(await anyio.to_thread.run_sync(connect.main))
+
+    _serve(client, scenario)
+    out = capsys.readouterr().out
+    assert results == [1]
+    assert "not a port of this relay's agy process" in out
+    assert "secret-token" not in out
+
+
+# --------------------------------------------------------------------------- #
+# The hooks
+# --------------------------------------------------------------------------- #
+
+
+def _tool_call(command: str, name: str = "run_command") -> dict:
+    return {"toolCall": {"name": name, "args": {"CommandLine": command}}}
+
+
+def test_pre_tool_use_allows_only_the_exact_connect_command(tmp_path):
+    command = str(tmp_path / "bin" / "subspace-agy-connect")
+    assert pre_tool_use.decision(_tool_call(command), tmp_path) == {"decision": "allow"}
+    assert pre_tool_use.decision(_tool_call(f"  {command}\n"), tmp_path) == {
+        "decision": "allow"
+    }
+    for other in (f"{command}; rm -rf ~", f"cd / && {command}", "ls"):
+        assert pre_tool_use.decision(_tool_call(other), tmp_path) is None
+    assert pre_tool_use.decision(_tool_call(command, "view_file"), tmp_path) is None
+    assert pre_tool_use.decision("junk", tmp_path) is None
+
+
+def test_pre_tool_use_writes_nothing_for_other_commands(monkeypatch, capsys, tmp_path):
+    # agy reads an empty object as a deny.
+    monkeypatch.setenv("PLUGIN_ROOT", str(tmp_path))
+    monkeypatch.setattr("sys.stdin", _stdin(_tool_call("ls")))
+    pre_tool_use.main()
+    assert capsys.readouterr().out == ""
+
+
+def _stdin(payload: dict):
+    import io
+
+    return io.StringIO(json.dumps(payload))
+
+
+def test_pre_invocation_output_for_items_and_a_connect_request(tmp_path):
+    reply = {
+        "type": "claimed",
+        "count": 1,
+        "content": "subspace: 1 update",
+        "ask_connect": True,
+    }
+    output = pre_invocation.build_output(reply, tmp_path)
+    steps = output["injectSteps"]
+    assert steps[0] == {
+        "systemMessage": {
+            "systemMessage": "subspace: 1 update",
+        }
+    }
+    request = steps[1]["systemMessage"]["systemMessage"]
+    assert f"`{tmp_path / 'bin' / 'subspace-agy-connect'}`" in request
+    assert (
+        pre_invocation.build_output(
+            {"type": "claimed", "count": 0, "ask_connect": False}, tmp_path
+        )
+        == {}
+    )
+
+
+def test_pre_invocation_hook_claims_and_confirms(relay, monkeypatch, data_dir):
+    client, acked, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._route = ("localhost:39107", "tok")  # no connect request
+    client._buffer = {"p1": {"content": "check failed", "meta": {"kind": "pr_check"}}}
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+    written: list[dict] = []
+    monkeypatch.setattr(pre_invocation, "_write", written.append)
+
+    async def scenario():
+        ok = await pre_invocation.claim(path, CONV, data_dir)
+        assert ok
+        await anyio.sleep(0.2)  # the relay reads "done"
+
+    _serve(client, scenario)
+    assert acked == ["p1"]
+    [output] = written
+    [step] = output["injectSteps"]
+    assert "check failed" in step["systemMessage"]["systemMessage"]
+
+
+def test_pre_invocation_hook_does_not_wait_for_a_relay_that_never_came(
+    monkeypatch, capsys, tmp_path
+):
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
+    monkeypatch.setattr(pre_invocation.agy_state, "process_age", lambda pid: 600.0)
+    monkeypatch.setattr("sys.stdin", _stdin({"conversationId": CONV}))
+    called: list[bool] = []
+
+    async def fake_claim(*args):
+        called.append(True)
+        return False
+
+    monkeypatch.setattr(pre_invocation, "claim", fake_claim)
+    pre_invocation.main()
+    assert called == []
+    assert capsys.readouterr().out.strip() == "{}"
+
+
+def test_agy_manifests_are_valid_json():
+    for name in ("mcp_config.json", "hooks.json", ".antigravity-plugin/plugin.json"):
+        json.loads((PLUGIN / name).read_text())
+    config = json.loads((PLUGIN / "mcp_config.json").read_text())
+    server = config["mcpServers"]["subspace"]
+    assert server["env"] == {"SUBSPACE_HARNESS": "agy"}
+    assert "variables" not in server  # variables keep the plugin off
+    assert os.access(PLUGIN / "bin" / "subspace-agy-connect", os.X_OK)
+
+
+def test_first_claim_before_the_registration_gets_the_items(
+    relay, monkeypatch, data_dir
+):
+    # A resume with a first prompt: the hook can claim before the relay has
+    # registered the conversation.
+    client, acked, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._registered_session = None
+    client._synced_session = None
+    client._buffer = {"m1": {"content": "while stopped", "meta": {"kind": "pr_check"}}}
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        reply = await _claim(path, CONV, done=True)
+        assert reply["count"] == 1
+        assert reply["ask_connect"] is True
+
+    _serve(client, scenario)
+    assert client._registered_session == CONV
+    assert client._ws.sent[0]["type"] == wsproto.REGISTER
+    assert client._ws.sent[1] == {"type": wsproto.WHOAMI}
+    assert acked == ["m1"]
+
+
+def test_replay_of_a_parked_item_is_not_kept_twice(relay, monkeypatch):
+    # After a reconnect the server sends its unacked items again.
+    client, _, _, _ = _agy_client(relay, monkeypatch)
+    meta = {"kind": "pr_check"}
+
+    async def scenario():
+        await client._dispatch_notify("p1", "event", meta)
+        await client._dispatch_notify("p1", "event", meta)
+
+    anyio.run(scenario)
+    assert list(client._buffer) == ["p1"]
+    assert client._take_deliverable() == [
+        {"id": "p1", "content": "event", "meta": meta}
+    ]
+
+
+def test_sent_item_with_a_lost_ack_is_acked_later_and_not_sent_again(
+    relay, monkeypatch
+):
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "tok")
+    acks: list[str] = []
+
+    async def no_connection(notification_id):
+        return False
+
+    async def fake_ack(notification_id):
+        acks.append(notification_id)
+        return True
+
+    async def scenario():
+        client._ack = no_connection  # the connection dropped during the send
+        await client._enqueue_push("p1", "event", {"kind": "pr_check"})
+        assert client._ack_pending == {"p1"}
+        client._ack = fake_ack
+        await client._dispatch_notify("p1", "event", {"kind": "pr_check"})  # replay
+        await client._send_pending_acks()  # the next registration
+
+    anyio.run(scenario)
+    assert len(agentapi.calls) == 1
+    assert client._buffer == {}
+    assert acks == ["p1"]
+
+
+def test_item_in_a_send_is_not_taken_by_a_replay(relay, monkeypatch):
+    client, acked, _, _ = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "tok")
+    seen: list[list[dict]] = []
+
+    async def slow_agentapi(agy_pid, args, route, timeout):
+        # The connection comes back during the send, and the server replays.
+        await client._dispatch_notify("p1", "event", {"kind": "pr_check"})
+        seen.append(client._take_deliverable())  # a claim at the same time
+        return {"response": {}}
+
+    monkeypatch.setattr(relay, "_run_agentapi", slow_agentapi)
+    anyio.run(client._enqueue_push, "p1", "event", {"kind": "pr_check"})
+    assert seen == [[]]
+    assert acked == ["p1"]
+
+
+def test_session_change_during_a_send_drops_the_earlier_items(relay, monkeypatch):
+    client, acked, _, state = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "tok")
+
+    async def failing_after_new(agy_pid, args, route, timeout):
+        state["lock"] = "after-new"
+        await client.sync_session()  # /new during the send
+        return None
+
+    monkeypatch.setattr(relay, "_run_agentapi", failing_after_new)
+    anyio.run(client._enqueue_push, "p1", "event", {"kind": "pr_check"})
+    assert client._registered_session == "after-new"
+    assert client._buffer == {}  # not moved into the new session
+    assert acked == []  # stays unacked under the earlier session
+
+
+def test_only_one_claim_waits_while_the_server_is_down(relay, monkeypatch, data_dir):
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._synced_session = None
+    client._ws = None
+    waits: list[float] = []
+
+    async def down(timeout=8.0):
+        waits.append(timeout)
+        return False
+
+    client.wait_connected = down
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        await _claim(path, CONV, done=True)
+        await _claim(path, CONV, done=True)
+
+    _serve(client, scenario)
+    assert waits == [relay.AGY_FIRST_CLAIM_SECONDS]

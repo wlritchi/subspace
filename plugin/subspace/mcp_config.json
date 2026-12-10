@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "subspace": {
+      "command": "uv",
+      "args": ["run", "-qs", "${PLUGIN_ROOT}/mcp/subspace-relay.py"],
+      "env": {
+        "SUBSPACE_HARNESS": "agy"
+      }
+    }
+  }
+}

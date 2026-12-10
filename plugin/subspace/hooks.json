@@ -1,0 +1,23 @@
+{
+  "subspace": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/agy-pre-invocation.py",
+        "timeout": 25
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/agy-pre-tool-use.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

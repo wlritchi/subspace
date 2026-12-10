@@ -95,7 +95,7 @@ subspace server ──WebSocket──▶ relay (MCP server, one per agy process)
                                  │  ▲
          agentapi send-message ──┘  │ Unix socket: route, claim, state
          (route from the agent)     │
-                                 hooks (SessionStart, PreInvocation)
+                                 hooks (PreInvocation, PreToolUse)
                                  subspace-agy-connect (agent run_command)
 ```
 
@@ -125,7 +125,7 @@ plugin/subspace/
 ├── hooks/hooks.json                # Claude Code (unchanged)
 ├── .antigravity-plugin/plugin.json # agy manifest
 ├── mcp_config.json                 # agy: the relay, with SUBSPACE_HARNESS=agy
-├── hooks.json                      # agy: SessionStart, PreInvocation, PreToolUse
+├── hooks.json                      # agy: PreInvocation, PreToolUse
 ├── hooks/agy-*.py                  # agy hook scripts
 ├── bin/subspace-agy-connect        # gives the route to the relay
 ├── mcp/subspace-relay.py           # one relay; the harness picks the delivery
@@ -168,10 +168,11 @@ This is the id that hooks get, that names the presence lock, and that
   pid.
 - **The registered conversation.** It is the conversation whose presence lock
   the agy process holds. The relay reads `/proc/locks`, and finds the lock
-  file in the presence directory by its inode. Each hook contact (the
-  `SessionStart` and `PreInvocation` hooks) starts a lock check at once, so
-  that the relay need not wait for its next poll. The relay registers an id
-  only from the lock. This keeps out the conversations of subagents and
+  file in the presence directory by its inode. Each `PreInvocation` hook
+  contact starts a lock check at once, so that the relay need not wait for its
+  next poll. The plugin has no `SessionStart` hook: `PreInvocation` runs right
+  after it, with the same ids. The relay registers an id only from the lock.
+  This keeps out the conversations of subagents and
   `/swarm` workers, which have no lock.
 - **A change of conversation.** `/new` or `/resume` in the TUI moves the lock,
   and no hook runs until the next prompt.
@@ -239,7 +240,9 @@ Claude Code relay sends a channel notification, the agy relay sends or holds.
   claims them.
 
 The relay does not need to know if a turn runs: a send during a turn waits for
-the next step boundary. A send uses no `--as-user`: that is for sidecars only,
+the next step boundary. A send into a conversation that has no steps yet (just
+after `/new`) adds the message, but starts no turn: the model gets it with the
+first prompt. A send uses no `--as-user`: that is for sidecars only,
 and a system message tells the model that the text is not from the user.
 
 **Text.** agy shows the sender of a sent message as `system`. So the text
@@ -249,18 +252,29 @@ has one such block for each item. A claim uses the same text in one
 `systemMessage` step.
 
 **Claim.** The `PreInvocation` hook connects to the relay and sends
-`claim` with the hook's `conversationId`. If the id is the registered session,
-the relay answers with the items that it holds for delivery: PR events,
-callbacks, and the messages that pass the threshold. Messages under the
-threshold stay held for `catch_up`. The hook writes the items as one
-`systemMessage` in `injectSteps`, with a short `metadata.user_markdown` line
-(`subspace: 2 messages`) so that the TUI shows that a delivery came. Then it
-sends `done`, and the relay acks them. If the hook ends before `done`, the
-items stay unacked and the next
-claim gets them again. This is the protocol of the Claude Code
-`UserPromptSubmit` claim, at each model call instead of at the first prompt.
-The hook waits for the relay at most about 2 s, because it delays each model
-call. A hook for another conversation (a subagent) gets nothing.
+`claim` with the hook's `conversationId`. If the id is the conversation whose
+presence lock the agy process holds, the relay answers with the items that it
+holds for delivery: PR events, callbacks, and the messages that pass the
+threshold. Messages under the threshold stay held for `catch_up`. The hook
+writes the items as one plain `systemMessage` in `injectSteps`, then sends
+`done`, and the relay acks them. If the hook ends before `done`, the items
+stay unacked and the next claim gets them again. This is the protocol of the
+Claude Code `UserPromptSubmit` claim, at each model call instead of at the
+first prompt. A hook for another conversation (a subagent) gets nothing.
+
+The hook output has no other fields. agy drops the whole output when a field
+has a type that it does not expect (a string in `metadata.user_markdown` made
+agy 1.5.28 panic in the hook caller), and the relay then acks items that the
+model never got. The TUI of agy 1.5.28 does not show `user_markdown` anyway.
+
+**Timing of a claim.** A claim delays the model call, so a later claim does
+not wait: the relay answers at once. The first claim of a session can come
+before the relay has connected, for example at a launcher resume with `-i`,
+where the first model call starts about one second after agy. So the first
+claim of each session waits up to 5 s for the connection and for the server's
+delivery pass (`whoami`). While the agy process is younger than 30 s, the hook
+also waits up to 10 s for the relay's socket to appear. After that, a hook that
+finds no socket returns at once.
 
 **The user does not see a sent message.** The TUI shows the agent's reply to
 a sent message, but not the message itself, and `--title` shows nothing. For
@@ -295,7 +309,10 @@ The launcher wake works for agy sessions with three changes.
 
 **Harness.** The relay sends `harness: "agy"` in `register`. The core keeps
 the harness of each session (default `claude-code`), puts it in the wake body
-as `harness`, and replaces `{harness}` in the account webhook's `url`:
+as `harness`, and replaces `{harness}` in the account webhook's `url`. A
+register with no valid `harness` keeps the session's harness, so that a
+gateway client of an agy session does not change it. The Claude Code relay
+sends `harness: "claude-code"`.
 
 ```toml
 [[account.webhook]]
@@ -352,7 +369,7 @@ not work, these take its place.
   with an `ssp_` credential, with no local relay. The agent calls `catch_up`.
   This works today, also for agy on a host without a relay.
 
-If agy gives the route to hooks (agy issue #1741), the `SessionStart` hook
+If agy gives the route to hooks (agy issue #1741), the `PreInvocation` hook
 gives it to the relay, and the connect step goes away. If the CLI gets
 sidecars (agy issue #2016), a sidecar can be reconsidered.
 
@@ -398,6 +415,23 @@ in a private tmux server, in auto mode with Gemini 4 Neon (11 model turns).
 - Unit: send failures drop the route after three in a row.
 - Manual, agy in tmux: idle delivery, delivery during a turn, a claim with no
   route, `/new` and `/resume`, a stop and a launcher resume.
+
+agy keeps no stderr of its MCP servers. For a manual test, set
+`SUBSPACE_RELAY_LOG=<file>` in the environment of agy: the relay then also
+writes its log lines to that file.
+
+The manual tests ran on 2026-12-10 with agy 1.5.28 and Gemini 4 Neon, against
+a server on this machine on a private port, with a tester session that sent
+DMs:
+
+| Test                                    | Result                                                                                                                                          |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| First turn                              | The claim asked for the connect; the model ran it, and the relay took the route. The session registered with `harness: "agy"`.                  |
+| Idle delivery                           | A DM started a turn, and the model answered it.                                                                                                 |
+| Delivery during a turn                  | A DM sent while an MCP tool approval prompt was open: the prompt stayed, and the model got the DM after the approval, in the same turn.         |
+| `/new`                                  | The relay registered the new conversation within one poll. A send into it started no turn (no steps yet); the model got it at the first prompt. |
+| `/resume`                               | The relay registered the resumed conversation; an idle DM started a turn.                                                                       |
+| Stop, then `--conversation <id> -i ...` | The DM that came while agy was stopped reached the first model call through the claim, with the connect request.                                |
 
 ## Spike results
 
