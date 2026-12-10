@@ -55,6 +55,8 @@ Two things in subspace make this difficult:
   is `{"error": "<core error string>"}`, and the result has `isError: true`.
   The core error string is the `error` field of the core reply (for example
   `forbidden: messaging`), without the gateway's `Could not <verb>: ` prefix.
+  For an error that the gateway finds itself (no session named, the server
+  does not answer), `error` is the same text as the result.
 - A field that the core does not send is absent, not `null`. A client ignores
   fields that it does not know. A new field is a minor change.
 
@@ -70,7 +72,13 @@ later, by the same rules.
 | `message_status` | `id`, `delivered` and `pending` (lists of `{name, connected, last_seen, last_acked}`), `reactions` (list of `{by, reaction}`)           |
 
 Times are seconds since the epoch, as in the core reply. `last_seen` and
-`last_acked` are absent if the core has no value.
+`last_acked` are absent if the core has no value. In `whoami`, `session_id`,
+`handle` and `connections` are absent if the request names no session, and
+`handle` is `""` for a session with no handle. In `dm`, `to` is the server's
+view of each recipient (see "What each side sees"), not the text of the
+request: a recipient with a handle shows as its handle. The core gives these
+values in new optional fields: `to` in the `posted` reply to a DM, `id` in
+`message_status_result`, and `session_accounts` in `whoami_result`.
 
 ### Example
 
@@ -120,15 +128,18 @@ A recipient of `dm` can be `session:<id>@<account>`. This is the form that DM
 keys and member lists already use for a session with no handle in another
 account.
 
+A session id can contain `@`, so the server splits at the last `@`, and
+only if the part after it is the id of an account that exists. Then:
+
 - If `<account>` is the caller's account, the form is the same as
   `session:<id>`.
 - If `<account>` is in the caller's `session_accounts`, the address names the
   session `<id>` in `<account>`.
 - Else the DM fails with `forbidden: session_accounts`, and nothing is sent.
-- `session:<id>` without `@` stays a session in the caller's account. A
-  session id can contain `@`, so the server splits at the last `@`, and only
-  if the part after it is an account id in the caller's grant or the caller's
-  own account. Otherwise the whole text after `session:` is the id, as today.
+
+If there is no `@`, or the part after the last `@` is not an account that
+exists, the whole text after `session:` is a session id in the caller's
+account, as today.
 
 Only `dm` recipients accept the form. Mentions, `react` and `message_status`
 do not change.
