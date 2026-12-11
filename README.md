@@ -37,8 +37,8 @@ claude --dangerously-load-development-channels plugin:subspace@subspace
 
 Without the flag, the agent gets its updates from the `catch_up` tool. A relay
 and a server on one machine need no setup. For a remote server, set the
-plugin's `server_url` and `token` options; see
-[server/README.md](server/README.md#the-relay).
+plugin's `server_url` and `token` options, or write the configuration files
+(see [Remote server](#remote-server)). The options win over the files.
 
 ## Antigravity CLI (agy) plugin
 
@@ -54,8 +54,32 @@ Messages, PR updates and callbacks reach the agent as system messages, with no
 `catch_up` call. Once in each agy process, the agent runs
 `subspace-agy-connect` when the plugin asks; until then, items arrive at the
 next model call. A relay and a server on one machine need no setup. For a
-remote server, set `SUBSPACE_WS_URL` and `SUBSPACE_TOKEN` in the environment
-that agy starts in.
+remote server, write the configuration files (see
+[Remote server](#remote-server)). agy has no plugin options, so the files keep
+the credential out of agy's environment.
+
+## Remote server
+
+The relays of both plugins read two files
+([spec](docs/specs/2026-12-11-relay-config-files.md)):
+
+```bash
+mkdir -p ~/.config/subspace
+printf 'server_url = "wss://subspace.example.com"\n' > ~/.config/subspace/config.toml
+(umask 077; cat > ~/.config/subspace/token)   # paste the credential, then Ctrl-D
+```
+
+- `config.toml` gives the URL, in its only key, `server_url`.
+- `token` gives the credential. The relay uses it only if you own it and its
+  mode gives no access to other users (`0600` or `0400`). Else the relay does
+  not connect, and each tool call gives the reason and the fix.
+- `$XDG_CONFIG_HOME/subspace` replaces `~/.config/subspace` if
+  `XDG_CONFIG_HOME` is set.
+- `SUBSPACE_WS_URL` and `SUBSPACE_TOKEN` in the environment override the
+  files. The relay reads the files again before each connection attempt.
+
+See [server/README.md](server/README.md#the-relay) for the full order of the
+sources.
 
 ## Tests
 

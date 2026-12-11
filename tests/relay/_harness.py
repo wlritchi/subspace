@@ -132,24 +132,32 @@ def relay_env(
     debounce_seconds: str = "0.5",
     credentials: str = "env",
 ) -> dict[str, str]:
-    """`credentials` selects the names that give the URL and the token: "env"
-    (SUBSPACE_), "option" (the plugin options), or "deprecated"
-    (NOTIFICATIONS_)."""
+    """`credentials` selects the sources of the URL and the token: "env"
+    (SUBSPACE_), "option" (the plugin options), or "files" (config.toml and the
+    token file)."""
     env = _isolated_environ()
     url = f"ws://127.0.0.1:{ws_port}"
+    # The relay reads the configuration files in this directory, not the ones
+    # in the home directory.
+    config_dir = Path(xdg_dir) / "config"
+    env["XDG_CONFIG_HOME"] = str(config_dir)
     if credentials == "env":
         env["SUBSPACE_WS_URL"] = url
         env["SUBSPACE_TOKEN"] = TOKEN
     elif credentials == "option":
         env["SUBSPACE_OPTION_WS_URL"] = url
         env["SUBSPACE_OPTION_TOKEN"] = TOKEN
-    elif credentials == "deprecated":
-        env["NOTIFICATIONS_WS_PORT"] = str(ws_port)
-        env["NOTIFICATIONS_TOKEN"] = TOKEN
+    elif credentials == "files":
+        files = config_dir / "subspace"
+        files.mkdir(parents=True, exist_ok=True)
+        (files / "config.toml").write_text(f'server_url = "{url}"\n')
+        token = files / "token"
+        token.write_text(TOKEN)
+        token.chmod(0o600)
     else:
         raise ValueError(f"unknown credentials setup: {credentials}")
-    # The relay reads the deprecated token file in this directory, not the one
-    # in the home directory.
+    # The relay names an old token file in this directory in its errors, not
+    # the one in the home directory.
     env["NOTIFICATIONS_DATA_DIR"] = str(xdg_dir)
     # One state directory for each session: the relays of a test share one
     # Claude Code ancestor, so they would share one state file, and the file

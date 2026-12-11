@@ -97,10 +97,10 @@ def test_schedule_deliver_and_ack(tmp_path):
         anyio.run(scenario)
 
 
-@pytest.mark.parametrize("credentials", ["option", "deprecated"])
+@pytest.mark.parametrize("credentials", ["option", "files"])
 def test_connects_with_each_credential_setup(tmp_path: Path, credentials: str) -> None:
-    """The plugin options alone, and the deprecated NOTIFICATIONS_WS_PORT and
-    NOTIFICATIONS_TOKEN alone, each give a working connection."""
+    """The plugin options alone, and config.toml with the token file alone,
+    each give a working connection."""
     with h.core(tmp_path) as stack:
         env = stack.push_env("sid-A", credentials=credentials)
         assert not any(name in env for name in ("SUBSPACE_WS_URL", "SUBSPACE_TOKEN"))

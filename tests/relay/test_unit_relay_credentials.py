@@ -1,7 +1,9 @@
 # vim: filetype=python
 """Unit tests for the relay's server URL and credential: the resolution order,
-the token files, the logs, redirects, a missing or refused credential, and the
-plugin manifest. See docs/specs/2026-11-11-relay-credentials.md."""
+the configuration files, the token files, the logs, redirects, a missing or
+refused credential, and the plugin manifest. See
+docs/specs/2026-11-11-relay-credentials.md and
+docs/specs/2026-12-11-relay-config-files.md."""
 
 import contextlib
 import importlib.util
@@ -46,7 +48,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         if (
             name.startswith(("SUBSPACE_", "NOTIFICATIONS_"))
             or name.lower() in _PROXY_NAMES
-            or name == "XDG_DATA_HOME"
+            or name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME")
         ):
             monkeypatch.delenv(name)
     directory = tmp_path / "home"
@@ -63,10 +65,28 @@ def _legacy_token(home: Path) -> Path:
     return home / ".claude" / "notifications" / "token"
 
 
-def _write(path: Path, text: str) -> Path:
+def _config(home: Path) -> Path:
+    return home / ".config" / "subspace" / "config.toml"
+
+
+def _user_token(home: Path) -> Path:
+    return home / ".config" / "subspace" / "token"
+
+
+def _write(path: Path, text: str, mode: int | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
+    if mode is not None:
+        path.chmod(mode)
     return path
+
+
+def _write_config(home: Path, url: str) -> Path:
+    return _write(_config(home), f'server_url = "{url}"\n')
+
+
+def _write_token(home: Path, text: str, mode: int = 0o600) -> Path:
+    return _write(_user_token(home), text, mode)
 
 
 # --------------------------------------------------------------------------- #
@@ -87,26 +107,6 @@ def _write(path: Path, text: str) -> Path:
             "wss://env.example",
             "SUBSPACE_WS_URL",
         ),
-        (
-            {"NOTIFICATIONS_WS_URL": "wss://old.example"},
-            "wss://old.example",
-            "NOTIFICATIONS_WS_URL",
-        ),
-        (
-            {"NOTIFICATIONS_WS_HOST": "10.0.0.5", "NOTIFICATIONS_WS_PORT": "9000"},
-            "ws://10.0.0.5:9000",
-            "NOTIFICATIONS_WS_HOST and NOTIFICATIONS_WS_PORT",
-        ),
-        (
-            {"NOTIFICATIONS_WS_HOST": "10.0.0.5"},
-            "ws://10.0.0.5:8137",
-            "NOTIFICATIONS_WS_HOST",
-        ),
-        (
-            {"NOTIFICATIONS_WS_PORT": "9000"},
-            "ws://127.0.0.1:9000",
-            "NOTIFICATIONS_WS_PORT",
-        ),
         ({}, "ws://127.0.0.1:8137", "the default URL"),
     ],
 )
@@ -120,23 +120,39 @@ def test_each_url_step(
     assert settings.url_source.label == label
 
 
-def test_url_steps_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    names = [
-        ("SUBSPACE_OPTION_WS_URL", "wss://one.example"),
-        ("SUBSPACE_WS_URL", "wss://two.example"),
-        ("NOTIFICATIONS_WS_URL", "wss://three.example"),
-        ("NOTIFICATIONS_WS_PORT", "9000"),
-    ]
-    for name, value in names:
-        monkeypatch.setenv(name, value)
+def test_config_url_step(home: Path) -> None:
+    path = _write_config(home, "wss://config.example")
+    settings = connection.resolve()
+    assert settings.url == "wss://config.example"
+    assert settings.url_source.label == f"the config file ({path})"
+    assert settings.url_source.kind == connection.CONFIG
+
+
+def test_url_steps_in_order(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUBSPACE_OPTION_WS_URL", "wss://one.example")
+    monkeypatch.setenv("SUBSPACE_WS_URL", "wss://two.example")
+    config = _write_config(home, "wss://three.example")
     assert connection.resolve().url == "wss://one.example"
     # Claude Code gives an unset option as an empty string.
     monkeypatch.setenv("SUBSPACE_OPTION_WS_URL", "")
     assert connection.resolve().url == "wss://two.example"
     monkeypatch.delenv("SUBSPACE_WS_URL")
     assert connection.resolve().url == "wss://three.example"
-    monkeypatch.delenv("NOTIFICATIONS_WS_URL")
-    assert connection.resolve().url == "ws://127.0.0.1:9000"
+    config.unlink()
+    assert connection.resolve().url == "ws://127.0.0.1:8137"
+
+
+def test_xdg_config_home_moves_both_files(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(home, "wss://wrong-place.example")
+    _write_token(home, "wrong-place")
+    xdg = tmp_path / "xdg-config"
+    _write(xdg / "subspace" / "config.toml", 'server_url = "wss://xdg.example"\n')
+    _write(xdg / "subspace" / "token", "xdg-value", 0o600)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    settings = connection.resolve()
+    assert (settings.url, settings.token) == ("wss://xdg.example", "xdg-value")
 
 
 @pytest.mark.parametrize(
@@ -144,7 +160,6 @@ def test_url_steps_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("SUBSPACE_OPTION_TOKEN", "the token option"),
         ("SUBSPACE_TOKEN", "SUBSPACE_TOKEN"),
-        ("NOTIFICATIONS_TOKEN", "NOTIFICATIONS_TOKEN"),
     ],
 )
 def test_each_token_variable_step(
@@ -158,11 +173,12 @@ def test_each_token_variable_step(
 
 
 def test_token_file_step(home: Path) -> None:
-    path = _write(_legacy_token(home), "file-value\n")
+    path = _write_token(home, "file-value\n")
     settings = connection.resolve()
     assert settings.token == "file-value"
     assert settings.token_source is not None
     assert settings.token_source.label == f"the token file ({path})"
+    assert settings.token_source.kind == connection.CONFIG
     assert not settings.uses_server_token_file
 
 
@@ -187,14 +203,18 @@ def test_empty_option_gives_subspace_token(monkeypatch: pytest.MonkeyPatch) -> N
     assert connection.resolve().token == "from-env"
 
 
-def test_option_wins_over_subspace_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_token_steps_in_order(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SUBSPACE_OPTION_TOKEN", "from-option")
     monkeypatch.setenv("SUBSPACE_TOKEN", "from-env")
-    monkeypatch.setenv("NOTIFICATIONS_TOKEN", "from-old-env")
-    settings = connection.resolve()
-    assert settings.token == "from-option"
-    assert settings.token_source is not None
-    assert settings.token_source.kind == connection.OPTION
+    token = _write_token(home, "from-file")
+    _write(_server_token(home), "from-server-file")
+    assert connection.resolve().token == "from-option"
+    monkeypatch.setenv("SUBSPACE_OPTION_TOKEN", "")
+    assert connection.resolve().token == "from-env"
+    monkeypatch.delenv("SUBSPACE_TOKEN")
+    assert connection.resolve().token == "from-file"
+    token.unlink()
+    assert connection.resolve().token == "from-server-file"
 
 
 def test_options_alone_give_the_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -212,7 +232,6 @@ def test_options_alone_give_the_values(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ({"SUBSPACE_OPTION_WS_URL": "wss://a", "SUBSPACE_TOKEN": "t"}, True),
         ({"SUBSPACE_WS_URL": "wss://a", "SUBSPACE_OPTION_TOKEN": "t"}, True),
-        ({"SUBSPACE_OPTION_WS_URL": "wss://a", "NOTIFICATIONS_TOKEN": "t"}, True),
         ({"SUBSPACE_OPTION_WS_URL": "wss://a", "SUBSPACE_OPTION_TOKEN": "t"}, False),
         ({"SUBSPACE_WS_URL": "wss://a", "SUBSPACE_TOKEN": "t"}, False),
         # The default URL is not a source.
@@ -232,70 +251,85 @@ def test_mixed_sources_log_a_warning(
     assert ("warning:" in capsys.readouterr().err) is warns
 
 
-def test_option_url_with_token_file_logs_a_warning(
-    home: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("url", "token", "warns"),
+    [
+        ("option", "file", True),
+        ("env", "file", True),
+        ("config", "env", True),
+        ("config", "option", True),
+        ("config", "file", False),
+        ("default", "file", False),
+        ("default", "server", False),
+    ],
+)
+def test_mixed_sources_with_the_files(
+    home: Path, monkeypatch: pytest.MonkeyPatch, url: str, token: str, warns: bool
 ) -> None:
-    _write(_legacy_token(home), "file-value")
-    monkeypatch.setenv("SUBSPACE_OPTION_WS_URL", "wss://a.example")
+    if url == "option":
+        monkeypatch.setenv("SUBSPACE_OPTION_WS_URL", "wss://a.example")
+    elif url == "env":
+        monkeypatch.setenv("SUBSPACE_WS_URL", "wss://a.example")
+    elif url == "config":
+        _write_config(home, "wss://a.example")
+    if token == "option":
+        monkeypatch.setenv("SUBSPACE_OPTION_TOKEN", "t")
+    elif token == "env":
+        monkeypatch.setenv("SUBSPACE_TOKEN", "t")
+    elif token == "file":
+        _write_token(home, "t")
+    else:
+        _write(_server_token(home), "t")
     settings = connection.resolve()
-    assert settings.mixed_sources
-    assert any(
-        line.startswith("warning:") for line in connection.source_lines(settings)
-    )
+    assert settings.token == "t"
+    assert settings.mixed_sources is warns
+    lines = connection.source_lines(settings)
+    assert any(line.startswith("warning:") for line in lines) is warns
 
 
 @pytest.mark.parametrize(
-    ("env", "label", "replacement"),
+    ("name", "value", "replacement"),
     [
-        (
-            {"NOTIFICATIONS_WS_URL": "wss://old.example"},
-            "NOTIFICATIONS_WS_URL",
-            "NOTIFICATIONS_WS_URL is deprecated: use SUBSPACE_WS_URL",
-        ),
-        (
-            {"NOTIFICATIONS_WS_PORT": "9000"},
-            "NOTIFICATIONS_WS_PORT",
-            "use SUBSPACE_WS_URL=ws://127.0.0.1:9000",
-        ),
-        (
-            {"NOTIFICATIONS_WS_HOST": "10.0.0.5", "NOTIFICATIONS_WS_PORT": "9000"},
-            "NOTIFICATIONS_WS_HOST and NOTIFICATIONS_WS_PORT",
-            "use SUBSPACE_WS_URL=ws://10.0.0.5:9000",
-        ),
-        (
-            {"NOTIFICATIONS_TOKEN": "t"},
-            "NOTIFICATIONS_TOKEN",
-            "NOTIFICATIONS_TOKEN is deprecated: use the token option or SUBSPACE_TOKEN",
-        ),
+        ("NOTIFICATIONS_WS_URL", "wss://old.example", "use SUBSPACE_WS_URL"),
+        ("NOTIFICATIONS_WS_HOST", "10.0.0.5", "use SUBSPACE_WS_URL"),
+        ("NOTIFICATIONS_WS_PORT", "9000", "use SUBSPACE_WS_URL"),
+        ("NOTIFICATIONS_TOKEN", "SENTINEL-TOKEN-7c1d", "use SUBSPACE_TOKEN"),
     ],
 )
-def test_deprecated_name_selects_its_step_and_logs_its_replacement(
+def test_removed_name_logs_its_replacement_and_has_no_effect(
     relay: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    env: dict[str, str],
-    label: str,
+    name: str,
+    value: str,
     replacement: str,
 ) -> None:
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
+    monkeypatch.setenv(name, value)
     settings = relay.DaemonClient()._resolve_settings()
-    sources = {settings.url_source.label}
-    if settings.token_source is not None:
-        sources.add(settings.token_source.label)
-    assert label in sources
+    assert settings.url == "ws://127.0.0.1:8137"
+    assert settings.token is None
     err = capsys.readouterr().err
-    assert replacement in err
-    assert err.count("deprecated") == 1
+    assert f"{name} is no longer read: {replacement}" in err
+    assert err.count("no longer read") == 1
+    assert "SENTINEL" not in err
 
 
-def test_deprecated_token_file_logs_its_replacement(
-    home: Path, capsys: pytest.CaptureFixture[str], relay: ModuleType
+@pytest.mark.parametrize("custom", [False, True])
+def test_old_token_file_is_not_read(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, custom: bool
 ) -> None:
-    _write(_legacy_token(home), "file-value")
-    relay.DaemonClient()._resolve_settings()
-    err = capsys.readouterr().err
-    assert "is deprecated: use the token option or SUBSPACE_TOKEN" in err
+    if custom:
+        monkeypatch.setenv("NOTIFICATIONS_DATA_DIR", str(tmp_path / "custom"))
+        old = _write(tmp_path / "custom" / "token", "file-value")
+    else:
+        old = _write(_legacy_token(home), "file-value")
+    monkeypatch.setenv("SUBSPACE_WS_URL", "wss://a.example")
+    settings = connection.resolve()
+    assert settings.token is None
+    assert connection.no_credential_error(settings).endswith(
+        f" The relay no longer reads {old}: put the credential in the token "
+        f"file ({_user_token(home)})."
+    )
 
 
 def test_sources_log_again_only_on_a_change(
@@ -311,56 +345,277 @@ def test_sources_log_again_only_on_a_change(
     assert "credential from the server's token file" in capsys.readouterr().err
 
 
+def test_source_lines_name_the_files(home: Path) -> None:
+    config = _write_config(home, "wss://a.example")
+    token = _write_token(home, "file-value")
+    assert connection.source_lines(connection.resolve()) == [
+        f"URL from the config file ({config}), credential from the token file ({token})"
+    ]
+
+
 # --------------------------------------------------------------------------- #
-# the deprecated token file (step 4)
+# config.toml
 # --------------------------------------------------------------------------- #
 
 
-def test_token_file_in_custom_data_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_config_empty_server_url_counts_as_not_set(home: Path) -> None:
+    _write(_config(home), 'server_url = ""\n')
+    settings = connection.resolve()
+    assert settings.url_source.kind == connection.DEFAULT
+    assert settings.config_error is None
+
+
+@pytest.mark.parametrize(
+    ("text", "warning"),
+    [
+        (
+            'server_url = "wss://a.example"\ntoken = "SENTINEL-TOKEN-7c1d"\n',
+            "has a token key. The relay does not read a credential from it",
+        ),
+        (
+            'server_url = "wss://a.example"\nSENTINEL-KEY = "SENTINEL-VALUE"\n',
+            "has keys that the relay does not read. It reads only server_url",
+        ),
+    ],
+)
+def test_config_other_key_warns_without_its_name_or_value(
+    home: Path,
+    relay: ModuleType,
+    capsys: pytest.CaptureFixture[str],
+    text: str,
+    warning: str,
 ) -> None:
-    custom = tmp_path / "custom"
-    _write(custom / "token", "custom-value")
-    monkeypatch.setenv("NOTIFICATIONS_DATA_DIR", str(custom))
-    monkeypatch.setenv("SUBSPACE_WS_URL", "wss://a.example")
-    assert connection.resolve().token == "custom-value"
+    path = _write(_config(home), text)
+    settings = relay.DaemonClient()._resolve_settings()
+    assert settings.url == "wss://a.example"
+    assert settings.config_error is None
+    err = capsys.readouterr().err
+    assert f"warning: the config file ({path}) {warning}" in err
+    assert "SENTINEL" not in err
 
 
-def test_token_file_link_to_an_existing_file(home: Path, tmp_path: Path) -> None:
-    target = _write(tmp_path / "target", "linked-value")
-    link = _legacy_token(home)
+def _make_bad_config(path: Path, tmp_path: Path, make: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if make == "syntax":
+        path.write_text('server_url = "wss://a.example"\nSENTINEL-TOKEN-7c1d\n')
+    elif make == "duplicate":
+        path.write_text("SENTINEL-KEY = 1\nSENTINEL-KEY = 2\n")
+    elif make == "not-a-string":
+        path.write_text("server_url = 8137\n")
+    elif make == "not-utf-8":
+        path.write_bytes(b'server_url = "\xff"\n')
+    elif make == "directory":
+        path.mkdir()
+    elif make == "dangling":
+        path.symlink_to(tmp_path / "gone")
+    elif make == "unreadable":
+        path.write_text('server_url = "wss://a.example"\n')
+        path.chmod(0)
+
+
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        ("syntax", "it is not valid TOML (at line 2, column "),
+        ("duplicate", "it is not valid TOML (at line 2, column "),
+        ("not-a-string", "server_url is not a string."),
+        ("not-utf-8", "it is not valid UTF-8."),
+        ("directory", "it is not a regular file."),
+        ("dangling", "it is a dangling link."),
+        ("unreadable", "it cannot be read."),
+    ],
+)
+def test_config_that_is_not_usable_gives_an_error(
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make: str,
+    reason: str,
+) -> None:
+    if make == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    path = _config(home)
+    _make_bad_config(path, tmp_path, make)
+    # The relay does not use a later source.
+    _write(_server_token(home), "master-value")
+    monkeypatch.setenv("SUBSPACE_TOKEN", "env-value")
+    try:
+        settings = connection.resolve()
+    finally:
+        if make == "unreadable":
+            path.chmod(0o600)
+    assert settings.config_error is not None
+    assert settings.config_error.startswith(
+        f"the config file ({path}) is not usable: {reason}"
+    )
+    assert "SENTINEL" not in settings.config_error
+    assert settings.token is None
+    assert connection.source_lines(settings)[0] == f"no URL: {settings.config_error}"
+
+
+def test_config_error_is_the_tool_error(
+    relay: ModuleType,
+    home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = _config(home)
+    _make_bad_config(path, tmp_path, "syntax")
+    _write(_server_token(home), "master-value")
+
+    async def scenario() -> str:
+        async with running_client(relay, monkeypatch):
+            with anyio.fail_after(5):
+                return await relay.list_agents()
+
+    text = anyio.run(scenario)
+    assert text.startswith(
+        f"subspace: the config file ({path}) is not usable: it is not valid TOML"
+    )
+    err = capsys.readouterr().err
+    assert err.count("is not valid TOML") == 1
+    assert "SENTINEL" not in err
+
+
+def test_env_url_skips_a_bad_config(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_bad_config(_config(home), tmp_path, "syntax")
+    monkeypatch.setenv("SUBSPACE_WS_URL", "wss://env.example")
+    monkeypatch.setenv("SUBSPACE_TOKEN", "env-value")
+    settings = connection.resolve()
+    assert settings.config_error is None
+    assert (settings.url, settings.token) == ("wss://env.example", "env-value")
+
+
+# --------------------------------------------------------------------------- #
+# the token file
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400])
+def test_token_file_private_mode_passes(home: Path, mode: int) -> None:
+    _write_token(home, "file-value", mode)
+    assert connection.resolve().token == "file-value"
+
+
+def test_token_file_link_to_a_private_file(home: Path, tmp_path: Path) -> None:
+    target = _write(tmp_path / "target", "linked-value", 0o600)
+    link = _user_token(home)
     link.parent.mkdir(parents=True)
     link.symlink_to(target)
     assert connection.resolve().token == "linked-value"
 
 
-def test_token_file_dangling_link(home: Path, tmp_path: Path) -> None:
-    link = _legacy_token(home)
-    link.parent.mkdir(parents=True)
-    link.symlink_to(tmp_path / "gone")
-    assert connection.read_token_file(link).problem == connection.DANGLING
-    assert connection.resolve().token is None
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o644, 0o660, 0o606])
+@pytest.mark.parametrize("linked", [False, True])
+def test_token_file_with_group_or_other_access_is_refused(
+    home: Path, tmp_path: Path, mode: int, linked: bool
+) -> None:
+    if linked:
+        target = _write(tmp_path / "target", "SENTINEL-TOKEN-7c1d", mode)
+        path = _user_token(home)
+        path.parent.mkdir(parents=True)
+        path.symlink_to(target)
+    else:
+        path = _write_token(home, "SENTINEL-TOKEN-7c1d", mode)
+    # A refused file does not fall through to the server's token file.
+    _write(_server_token(home), "master-value")
+    settings = connection.resolve()
+    assert settings.token is None
+    assert not settings.uses_server_token_file
+    error = connection.no_credential_error(settings)
+    assert error.endswith(
+        f" The token file ({path}) is not usable: its mode is {mode:04o}, so "
+        f"other users can read it. Run chmod 600 {path}."
+    )
+    assert "server's token file" not in error
+    assert "SENTINEL" not in error
+    assert "SENTINEL" not in repr(settings)
 
 
-def test_token_file_empty(home: Path) -> None:
-    path = _write(_legacy_token(home), " \n")
-    assert connection.read_token_file(path).problem == connection.EMPTY
-    assert connection.resolve().token is None
+def _make_bad_token(path: Path, tmp_path: Path, make: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if make == "directory":
+        path.mkdir()
+    elif make == "fifo":
+        os.mkfifo(path, 0o600)
+    elif make == "empty":
+        _write(path, " \n", 0o600)
+    elif make == "dangling":
+        path.symlink_to(tmp_path / "gone")
+    elif make == "unreadable":
+        _write(path, "SENTINEL-TOKEN-7c1d", 0)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
-def test_token_file_unreadable(home: Path) -> None:
-    path = _write(_legacy_token(home), "secret")
-    path.chmod(0)
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        ("directory", connection.NOT_REGULAR),
+        ("fifo", connection.NOT_REGULAR),
+        ("empty", connection.EMPTY),
+        ("dangling", connection.DANGLING),
+        ("unreadable", connection.UNREADABLE),
+    ],
+)
+def test_token_file_that_is_not_usable_is_refused(
+    home: Path, tmp_path: Path, make: str, reason: str
+) -> None:
+    if make == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    path = _user_token(home)
+    _make_bad_token(path, tmp_path, make)
+    _write(_server_token(home), "master-value")
     try:
-        assert connection.read_token_file(path).problem == connection.UNREADABLE
-        assert connection.resolve().token is None
+        settings = connection.resolve()
     finally:
-        path.chmod(0o600)
+        if make == "unreadable":
+            path.chmod(0o600)
+    assert settings.token is None
+    assert not settings.uses_server_token_file
+    assert settings.token_file is not None
+    assert settings.token_file.problem == reason
+    error = connection.no_credential_error(settings)
+    assert f" The token file ({path}) is not usable: {reason}." in error
+    assert "chmod" not in error
+    assert "server's token file" not in error
+
+
+def test_token_file_of_another_owner_is_refused(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_token(home, "file-value")
+    uid = os.geteuid()
+    monkeypatch.setattr(connection.os, "geteuid", lambda: uid + 1)
+    settings = connection.resolve()
+    assert settings.token is None
+    assert settings.token_file is not None
+    assert settings.token_file.problem == connection.NOT_OWNED
+    assert (
+        f"The token file ({path}) is not usable: the user that runs the relay "
+        "does not own it." in connection.no_credential_error(settings)
+    )
+
+
+def test_server_token_file_needs_no_private_mode(home: Path) -> None:
+    _write(_server_token(home), "master-value", 0o644)
+    assert connection.resolve().token == "master-value"
+
+
+def test_no_credential_error_without_plugin_options(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUBSPACE_WS_URL", "wss://a.example")
+    error = connection.no_credential_error(connection.resolve(), options=False)
+    assert error == (
+        f"no credential. Put it in the token file ({_user_token(home)}, mode "
+        "0600), or set SUBSPACE_TOKEN."
+    )
 
 
 # --------------------------------------------------------------------------- #
-# the server's token file (step 5)
+# the server's token file
 # --------------------------------------------------------------------------- #
 
 
@@ -397,9 +652,7 @@ def test_server_token_file_follows_xdg_data_home(
     [
         "SUBSPACE_OPTION_WS_URL",
         "SUBSPACE_WS_URL",
-        "NOTIFICATIONS_WS_URL",
-        "NOTIFICATIONS_WS_HOST",
-        "NOTIFICATIONS_WS_PORT",
+        "config.toml",
     ],
 )
 @pytest.mark.parametrize("url", ["ws://127.0.0.1:8137", "ws://localhost:8137"])
@@ -407,13 +660,10 @@ def test_url_setting_turns_off_the_server_token_file(
     home: Path, monkeypatch: pytest.MonkeyPatch, name: str, url: str
 ) -> None:
     _write(_server_token(home), "master-value")
-    if name == "NOTIFICATIONS_WS_HOST":
-        value = url.split("//")[1].split(":")[0]
-    elif name == "NOTIFICATIONS_WS_PORT":
-        value = "8137"
+    if name == "config.toml":
+        _write_config(home, url)
     else:
-        value = url
-    monkeypatch.setenv(name, value)
+        monkeypatch.setenv(name, url)
     settings = connection.resolve()
     assert settings.token is None
     assert settings.server_token_file is None
@@ -425,7 +675,7 @@ def test_url_setting_turns_off_the_server_token_file(
 
 def test_token_file_comes_before_server_token_file(home: Path) -> None:
     _write(_server_token(home), "master-value")
-    _write(_legacy_token(home), "file-value")
+    _write_token(home, "file-value")
     settings = connection.resolve()
     assert settings.token == "file-value"
     assert not settings.uses_server_token_file
@@ -720,11 +970,12 @@ def test_no_credential_does_not_connect_or_create_a_file(
     assert server.requests == []
     assert text == (
         "subspace: no credential. Set the plugin's token option "
-        "(/plugin configure subspace@subspace), or SUBSPACE_TOKEN."
+        "(/plugin configure subspace@subspace), SUBSPACE_TOKEN, or the token "
+        f"file ({_user_token(home)}, mode 0600)."
     )
-    assert not _legacy_token(home).exists()
-    assert not _server_token(home).exists()
     assert not _legacy_token(home).parent.exists()
+    assert not _server_token(home).exists()
+    assert not _user_token(home).parent.exists()
 
 
 def test_no_credential_with_default_url_names_the_server_token_file(
@@ -738,7 +989,8 @@ def test_no_credential_with_default_url_names_the_server_token_file(
     text = anyio.run(scenario)
     assert text == (
         "subspace: no credential. Set the plugin's token option "
-        "(/plugin configure subspace@subspace), or SUBSPACE_TOKEN. "
+        "(/plugin configure subspace@subspace), SUBSPACE_TOKEN, or the token "
+        f"file ({_user_token(home)}, mode 0600). "
         "The relay also read the server's token file "
         f"({_server_token(home)}): it does not exist. "
         "For a server on this machine, start the server first."
@@ -753,7 +1005,7 @@ def test_refused_handshake_names_the_credential_source(
     capsys: pytest.CaptureFixture[str],
     status: int,
 ) -> None:
-    path = _write(_legacy_token(home), "file-value")
+    path = _write_token(home, "file-value")
 
     async def scenario() -> tuple[str, str, bool]:
         async with running(FakeServer(status)) as server:
@@ -1010,7 +1262,8 @@ def test_unreachable_error_names_the_new_settings(
     monkeypatch.setattr(relay, "DAEMON", relay.DaemonClient())
     text = relay._daemon_unreachable_message()
     assert text.startswith("The subspace server is not reachable at ws://127.0.0.1:9.")
-    assert "server_url option or SUBSPACE_WS_URL" in text
+    assert "server_url option, SUBSPACE_WS_URL, or server_url in" in text
+    assert str(connection.config_path()) in text
     assert "NOTIFICATIONS_" not in text
 
 
@@ -1119,21 +1372,25 @@ def test_secrets_stay_out_of_logs_and_tool_errors(
         assert "SENTINEL" not in text
 
 
-def test_secret_in_deprecated_host_stays_out_of_logs(
+def test_secrets_from_the_files_stay_out_of_logs(
     relay: ModuleType,
+    home: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("NOTIFICATIONS_WS_HOST", f"{_USERINFO}@127.0.0.1")
-    monkeypatch.setenv("NOTIFICATIONS_WS_PORT", "9")
-    monkeypatch.setenv("SUBSPACE_TOKEN", "SENTINEL-TOKEN-7c1d")
+    """A URL with user information in config.toml, and the credential in the
+    token file."""
+    _write_config(home, f"ws://{_USERINFO}@127.0.0.1:9")
+    _write_token(home, "SENTINEL-TOKEN-7c1d")
     client = relay.DaemonClient()
     monkeypatch.setattr(relay, "DAEMON", client)
     settings = client._resolve_settings()
     assert settings.url == f"ws://{_USERINFO}@127.0.0.1:9"
+    assert settings.token == "SENTINEL-TOKEN-7c1d"
     text = relay._daemon_unreachable_message()
     err = capsys.readouterr().err
-    assert "use SUBSPACE_WS_URL=<URL with user information>" in err
+    assert "credential from the token file" in err
+    assert "<URL with user information>" in text
     assert "SENTINEL" not in err
     assert "SENTINEL" not in text
 

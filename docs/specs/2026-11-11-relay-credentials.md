@@ -2,6 +2,10 @@
 
 Status: draft. Date: 2026-11-11.
 
+[2026-12-11-relay-config-files.md](2026-12-11-relay-config-files.md) changes
+the resolution order: it adds `config.toml` and a token file, and removes the
+deprecated `NOTIFICATIONS_` names and the token file of step 4.
+
 This spec changes how the relay (the `subspace` plugin) gets the server URL
 and its credential. Read [2026-10-10-identity.md](2026-10-10-identity.md) for
 accounts and credentials.

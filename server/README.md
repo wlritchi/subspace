@@ -73,8 +73,29 @@ server uses `SUBSPACE_DATA_DIR`, set the same value for Claude Code. This step
 trusts the process that listens on that port. On a machine where other users
 or untrusted programs run, set the URL and a credential.
 
-For other setups, set the plugin's two options. Claude Code stores them and
-gives them only to the relay process:
+For other setups, use the configuration files, or (in Claude Code) the
+plugin's options. The files work for the relays of Claude Code and of the
+Antigravity CLI (agy):
+
+- `~/.config/subspace/config.toml` (or `$XDG_CONFIG_HOME/subspace/config.toml`)
+  gives the URL: `server_url = "wss://subspace.example.com"`. It holds no
+  other setting.
+- `~/.config/subspace/token` gives the credential. The relay uses it only if
+  you own it and its mode gives no access to other users (`0600` or `0400`).
+  If the file exists but fails a check, the relay does not connect, and each
+  tool call says why.
+
+```bash
+mkdir -p ~/.config/subspace
+printf 'server_url = "wss://subspace.example.com"\n' > ~/.config/subspace/config.toml
+(umask 077; cat > ~/.config/subspace/token)   # paste the credential, then Ctrl-D
+```
+
+The relay reads the files again before each connection attempt, so a change
+needs no restart.
+
+In Claude Code, the plugin's two options do the same. Claude Code stores them
+and gives them only to the relay process:
 
 - `server_url`: the WebSocket URL of the server, for example
   `wss://subspace.example.com`.
@@ -95,27 +116,32 @@ A change takes effect when Claude Code restarts.
 The relay takes the first value that is set and not empty. It reads the
 sources again before each connection attempt.
 
-- URL: the `server_url` option, `SUBSPACE_WS_URL`, `NOTIFICATIONS_WS_URL`
-  (deprecated), `NOTIFICATIONS_WS_HOST` and `NOTIFICATIONS_WS_PORT`
-  (deprecated), then `ws://127.0.0.1:8137`.
-- Credential: the `token` option, `SUBSPACE_TOKEN`, `NOTIFICATIONS_TOKEN`
-  (deprecated), `$NOTIFICATIONS_DATA_DIR/token` (deprecated; default
-  `~/.claude/notifications/token`), then the server's token file, only if no
-  source gives a URL.
+- URL: the `server_url` option, `SUBSPACE_WS_URL`, `server_url` in
+  `config.toml`, then `ws://127.0.0.1:8137`.
+- Credential: the `token` option, `SUBSPACE_TOKEN`, the token file, then the
+  server's token file, only if no source gives a URL.
+
+The relay no longer reads `NOTIFICATIONS_WS_URL`, `NOTIFICATIONS_WS_HOST`,
+`NOTIFICATIONS_WS_PORT`, `NOTIFICATIONS_TOKEN`, or
+`~/.claude/notifications/token`. It logs a line for each of these variables
+that is set.
 
 The relay does not read `SUBSPACE_WS_HOST` or `SUBSPACE_WS_PORT`: those give
 the address that the server listens on.
 
 The options come first: an environment variable can be meant for a different
-program, for example a `SUBSPACE_TOKEN` exported to start a server. A
-credential in the option is not in the environment of the agent's commands,
-hooks, or other MCP servers, if you also remove `SUBSPACE_TOKEN` and
-`NOTIFICATIONS_TOKEN` from Claude Code's environment. The agent can still read
-the option from Claude Code's credential store.
+program, for example a `SUBSPACE_TOKEN` exported to start a server. The
+environment comes before the files, so that it can override them for one
+launch. A credential in the option or in the token file is not in the
+environment of the agent's commands, hooks, or other MCP servers, if you also
+remove `SUBSPACE_TOKEN` from the environment. The agent runs as the same user,
+so it can still read the token file and Claude Code's credential store.
 
 The relay logs the source of each value at startup, never the credential. If
-no source gives a credential, or the server refuses it, each tool call says
-what to set. The relay does not follow redirects.
+the URL and the credential come from different kinds of source (an option,
+the environment, the files), it logs a warning. If no source gives a
+credential, or the server refuses it, each tool call says what to set. The
+relay does not follow redirects.
 
 The WebSocket is authenticated with a shared token. By default the server
 auto-creates it at `<SUBSPACE_DATA_DIR>/token` (mode `0600`) on first use, and
@@ -249,10 +275,9 @@ uv run -qs scripts/migrate-from-notifications.py
 
 The script moves the directory to `$SUBSPACE_DATA_DIR` (default
 `$XDG_DATA_HOME/subspace`) and links `~/.claude/notifications/token` to the moved
-token. That link is a deprecated credential source for the relay. A relay with
-no URL setting also reads the server's token file directly, so a local setup
-does not need the link. For the relay's own settings, see
-[The relay](#the-relay).
+token. The relay no longer reads that link. A relay with no URL setting reads
+the server's token file directly, so a local setup needs no link. For the
+relay's own settings, see [The relay](#the-relay).
 
 ## Remote-agent gateway
 

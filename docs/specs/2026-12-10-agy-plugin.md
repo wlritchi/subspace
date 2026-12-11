@@ -146,10 +146,12 @@ spike did not check if agy can install a subdirectory.
 `SUBSPACE_HARNESS=agy`. It declares no `variables`: a server with `variables`
 keeps the whole plugin off until the user fills them in, also if they are only
 optional. The credential steps of the
-[relay credentials spec](2026-11-11-relay-credentials.md) do not change, so a
-relay and a server on one machine need no setup. For a remote server, the user
-sets `SUBSPACE_WS_URL` and `SUBSPACE_TOKEN` (or a token file) in the
-environment that agy starts in; the relay gets the environment of agy.
+[relay credentials spec](2026-11-11-relay-credentials.md) apply, so a relay and
+a server on one machine need no setup. For a remote server, the user writes
+`~/.config/subspace/config.toml` and `~/.config/subspace/token` (see
+[2026-12-11-relay-config-files.md](2026-12-11-relay-config-files.md)), or sets
+`SUBSPACE_WS_URL` and `SUBSPACE_TOKEN` in the environment that agy starts in;
+the relay gets the environment of agy.
 
 The relay script gets a delivery interface with two implementations: the
 channel delivery of today, and the agy delivery of this spec. The tools, the

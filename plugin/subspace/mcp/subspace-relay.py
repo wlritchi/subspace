@@ -1153,8 +1153,14 @@ class DaemonClient:
 
     async def _connect_once(self) -> None:
         settings = self._resolve_settings()
+        if settings.config_error is not None:
+            # The source lines already give the error.
+            self._credential_error = f"subspace: {settings.config_error}"
+            return
         if settings.token is None:
-            error = connection.no_credential_error(settings)
+            error = connection.no_credential_error(
+                settings, options=self.harness != AGY_HARNESS
+            )
             self._credential_error = f"subspace: {error}"
             self._log_failure(error)
             return
@@ -1867,11 +1873,12 @@ DAEMON = _make_daemon()
 def _daemon_unreachable_message() -> str:
     if DAEMON.credential_error is not None:
         return DAEMON.credential_error
+    option = "the plugin's server_url option, " if DAEMON.harness != AGY_HARNESS else ""
     return (
         f"The subspace server is not reachable at {DAEMON.display_url()}. Start "
         "it (for a local server: systemctl --user start subspace-server), or set "
-        "the plugin's server_url option or SUBSPACE_WS_URL to its address, and "
-        "try again."
+        f"{option}SUBSPACE_WS_URL, or server_url in {connection.config_path()} to "
+        "its address, and try again."
     )
 
 
