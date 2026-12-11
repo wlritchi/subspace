@@ -343,6 +343,42 @@ the person starts, or through the tmux fallback below.
 The rules for grace, cooldown, covered messages and done sessions do not
 change.
 
+### The Hyperspace agy plugin
+
+The Hyperspace agy plugin runs in the same agy processes, and it also has a
+`PreInvocation` hook. At the first turn of a resumed agy process on a host
+that does not hold the Hyperspace lease of the session, its hook stops the
+turn: it returns an `errorMessage` step with `terminationBehavior: terminate`,
+and the model gets no call.
+
+These facts were measured with agy 1.5.22 on 2026-12-11, with two probe
+plugins in a private agy home:
+
+- agy runs the `PreInvocation` hooks of the plugins in the order of the plugin
+  names, not in the order of the installs. `pa` ran before `pb` in 7 of 7
+  processes. `hyperspace` ran before `subspace` in 3 of 3 processes, also
+  when `subspace` was installed first.
+- When a `PreInvocation` hook stops the turn, agy does not run the
+  `PreInvocation` hooks of the plugins that come after it. `Stop` runs for all
+  plugins, with `terminationReason` `TERMINAL_CUSTOM_HOOK`. `PostInvocation`
+  does not run: it runs only after a model call.
+- The `injectSteps` of the hooks that ran before the stop stay in the
+  transcript, before the error step. At the next turn of the conversation, the
+  model got them.
+
+Thus, when the Hyperspace hook stops a turn, the subspace claim does not run,
+and the relay acks nothing. The items wait for the next claim.
+
+If the order changes (a later agy changes it, or a plugin whose name comes
+after `subspace` stops turns), the claim can run before the stop. The relay
+then acks items at `done` that the model did not get in that turn. In the
+same agy process, the model gets them at the next turn, from the transcript.
+But after a stop for the lease, the session continues on the host that holds
+the lease, and its conversation does not have the items. Then the relay must
+ack a claim at the next `PostInvocation`, not at `done`. After a `Stop` with
+`TERMINAL_CUSTOM_HOOK` and no `PostInvocation`, the relay keeps the items
+unacked, and does not inject them again, because they are in the transcript.
+
 ## Fallbacks
 
 The design depends on agy behavior that has no documentation. If a part does
@@ -358,7 +394,13 @@ not work, these take its place.
   idle: `subspace: 2 new messages`. The line starts a turn, and the claim
   delivers. The relay knows that the session is idle from the hooks: a `Stop`
   with no `PreInvocation` after it. The line can mix with text that a person
-  types, so it is only for launcher-run sessions.
+  types, so it is only for launcher-run sessions. The nudge is not
+  implemented. A typed line is a `USER_INPUT` step, and the Hyperspace agy
+  plugin takes a `USER_INPUT` step at the start of a turn as a prompt of the
+  user, which reopens a `done` session. Thus the line must have a fixed form
+  that Hyperspace can match (the prefix `subspace: `), and Hyperspace must
+  know that form before the nudge ships, as its Claude Code adapter knows the
+  channel events.
 - **`send-message` changes.** If a later agy interrupts a turn on a send, the
   relay sends only when the session is idle (as above), and holds items for
   claims while a turn runs.
