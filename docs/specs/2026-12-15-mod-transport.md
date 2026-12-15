@@ -1,7 +1,9 @@
 # Delivery without channels: a mod transport and an approved plugin channel
 
-Status: research, 2026-12-15. Nothing is implemented. The recommendation at the
-end needs a decision.
+Status: research, 2026-12-15. Decided the same day: build the mod transport as
+the fallback (recommendation 1). It is implemented; see
+[Implementation](#implementation) at the end. The approved plugin channel stays
+optional.
 
 This spec uses the terms of the [launcher wake spec](2026-10-28-launcher-wake.md)
 and the [agy plugin spec](2026-12-10-agy-plugin.md).
@@ -312,3 +314,115 @@ work, and it applies to every transport.
   line, as the agy delivery does?
 - Should the relay move the old id's state after a move, or should the server
   link the two ids?
+
+## Implementation
+
+The relay and the plugin's hooks module (`plugin/subspace/hooks/register.ts`)
+implement recommendation 1. The prototype above was a sketch; these are the
+choices that replaced it.
+
+### The relay's mod mode
+
+- **Modes.** The relay has four: detecting, `push` (a channel), `mod` (a hooks
+  module polls), and `pull` (`catch_up` only). A channel always wins: when
+  detection finds the channel registered, the relay goes to `push`, also from
+  `mod`. When detection gives pull mode and a module has polled in the last 90
+  seconds, the relay goes to `mod`. A poll in pull mode also changes the mode
+  to `mod`. A module that has not polled for 90 seconds is gone, and the relay
+  goes back to pull mode. In `mod`, the threshold gate, the held messages, the
+  debounce and the resume hold work as in `push`.
+- **Batches.** The delivery step (`_deliver_one`, `_deliver_pending`) puts a
+  coalesced burst in an outbox as one batch, or more if the burst has more
+  than 50,000 characters. The items stay unacked until the module acks the
+  batch. A replay of an item in the outbox, or of an item that the module
+  acked, is not delivered again (as for the agy delivery). `catch_up` drains
+  the batches that no module has.
+- **Leases.** A poll leases the oldest batch, one batch at a time, so the
+  order holds. The lease lasts 60 seconds, and the module renews it every 20
+  seconds while its submit waits: on 2.1.301 the submit waits until the
+  running turn ends. A lease that ends without an ack (the module or its
+  process went away) lets the batch go out again. A batch whose lease ended
+  outside mod mode goes to the channel in push mode, else to the buffer.
+- **Release.** The module releases a batch that it did not submit: a hook
+  dropped the prompt, the submit failed, or the session hosts the agents view.
+  The items go to the buffer for `catch_up`, and are not offered again. A
+  release with `detach` (the host case) also puts the relay in pull mode.
+
+### The socket
+
+- **Name.** `<state dir>/<claude pid>.mod.sock`, beside the hook socket
+  `<claude pid>.sock`. The state dir is `$XDG_RUNTIME_DIR/claude-notifications`,
+  else `${TMPDIR:-/tmp}/claude-notifications-<uid>`, as for the hooks.
+- **The pid.** The module runs `sh -c 'echo "$PPID $(id -u)"'` once at start.
+  `$.process.hookEnv()` gives `CLAUDE_PID` on 2.1.337 and later, but 2.1.301
+  refuses to load a module that names it ("not an event"), although
+  `claude plugin validate` accepts it there.
+- **Peer check.** The module's `$.http.fetch` connects from the Claude Code
+  process itself. The relay reads the peer's pid with `SO_PEERCRED` and answers
+  403 to any process that is not its Claude Code process or under it. On a
+  platform without `SO_PEERCRED`, the private state directory is the only
+  guard, as for the hook socket.
+- **Calls.** HTTP/1.1, one request for each connection, JSON bodies:
+  - `GET /next?wait=<seconds>&session=<id>`: a long poll, at most 30 seconds.
+    The reply is `{mode, session_id, batch}`, with `batch` null or
+    `{id, count, text}`. A module whose session id is not the registered one
+    gets no batch.
+  - `POST /renew`, `POST /ack`, `POST /release` with `{"batch": <id>}`;
+    `/release` also takes `"detach": true`.
+
+### The module
+
+- In `session.start`, after the engine's start, the module starts a loop for
+  the life of the session. It polls `/next`. For a batch, it calls
+  `$.prompt.submit({ text, wait: false })`, then acks the batch, or releases
+  it if the result is a `drop` or the call failed. In push mode it looks again
+  every 60 seconds. With no relay, it tries again after 2 seconds, two times
+  longer each time, up to 30 seconds.
+- **Host check.** In an interactive session with no surface
+  (`$.session.surfaces()` empty), the process hosts the agents view. The
+  module does not poll there, and the relay goes to pull mode after 90
+  seconds. If the session becomes the host while a submit waits, the module
+  releases the batch with `detach`. A session that is not interactive (`-p`,
+  an SDK host) has no surface, and the module delivers there.
+
+### Framing and text for the model
+
+- The relay gives the text to submit. It wraps the batch in a tag with the
+  meta that a channel event carries:
+
+  ```text
+  <subspace kind="message" severity="high" count="1">
+  #12 [dm] rocky: can you look at PR 5? (→ you)
+  </subspace>
+  ```
+
+  Message content already names the sender and the topic, so the tag has no
+  heading for each item. Claude Code puts its own frame around the text.
+
+- `INSTRUCTIONS` names both routes (channel events, and prompts from the
+  subspace plugin with a `<subspace>` block) and `catch_up` for when neither
+  reaches the session. `delivery_hint` and the `catch_up` note have a wording
+  for each mode.
+
+### Host tests
+
+The tests ran as in [Test setup](#test-setup), against the server release that
+is deployed now (1.10.0), with the plugin installed from a copy of the
+marketplace.
+
+| Case                                                       | 2.1.346           | 2.1.337           | 2.1.301           |
+| ---------------------------------------------------------- | ----------------- | ----------------- | ----------------- |
+| Interactive, idle: DM starts a turn                        | yes               | yes               | yes               |
+| Interactive, DM during a tool call                         | in turn           | in turn           | after the turn    |
+| `claude --bg`                                              | yes               | yes               | yes               |
+| DM while stopped, `rm`, `--bg --resume`                    | yes (resume hook) | yes (resume hook) | yes (resume hook) |
+| Live DM after that resume                                  | yes               | yes               | yes               |
+| Agents view: the moved copy (new id)                       | yes               | yes               | yes               |
+| Dispatched from the agents view                            | yes               | yes               | yes               |
+| Agents-view host (old id): no submit, pull mode after 90 s | yes               | yes               | yes               |
+| Channel session: channel event, no prompt                  | yes               | not tested        | not tested        |
+
+After the person leaves the agents view with Esc, the terminal attaches to the
+moved copy, and the host's module stays without a surface. A DM to the old id
+waits unacked in the host's relay. That is the session-id move in
+[A gap in both directions](#a-gap-in-both-directions-moves-change-the-session-id).

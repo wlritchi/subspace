@@ -177,6 +177,13 @@ def ipc_path(claude_pid: int) -> Path:
     return state_dir() / f"{claude_pid}.sock"
 
 
+def mod_ipc_path(claude_pid: int) -> Path:
+    """The local socket on which the relay of this Claude Code process serves
+    the plugin's hooks module (HTTP), which delivers items with a prompt when
+    the session is not a channel. The module finds it by the same pid."""
+    return state_dir() / f"{claude_pid}.mod.sock"
+
+
 def _resume_path(claude_pid: int) -> Path:
     return state_dir() / f"{claude_pid}.resume"
 
@@ -393,7 +400,7 @@ def reap_stale() -> None:
     ]
     for entry in entries:
         try:
-            pid = int(entry.stem)
+            pid = int(entry.name.split(".", 1)[0])
         except ValueError:
             continue
         if not _pid_alive(pid):

@@ -1,0 +1,164 @@
+// The subspace hooks module. When the session is not a channel, the relay
+// (../mcp/subspace-relay.py) gives this module its items in batches, and the
+// module submits each batch as a prompt. In a channel session the relay sends
+// no batches, and the module only looks again from time to time.
+// The design is docs/specs/2026-12-15-mod-transport.md in the subspace repo.
+import type { EngineInterface, Register } from "claude-code";
+
+// A poll waits this long in the relay for a batch.
+const POLL_WAIT_SECONDS = 25;
+const POLL_TIMEOUT_MS = 40_000;
+const CALL_TIMEOUT_MS = 10_000;
+// A poll that comes back sooner than this with nothing is followed by a pause
+// of the same length, so that a relay that answers at once gets no busy loop.
+const POLL_MIN_MS = 1_000;
+// In a channel session, look again this rarely.
+const PUSH_RECHECK_MS = 60_000;
+// While the session hosts the agents view, look again this often.
+const HOST_RECHECK_MS = 5_000;
+// No relay yet, or it went away: wait this long, two times longer after each
+// failure, up to the maximum.
+const RETRY_MIN_MS = 2_000;
+const RETRY_MAX_MS = 30_000;
+// While a submit waits, renew the lease of its batch this often. The relay
+// ends a lease that is not renewed in 60 s.
+const RENEW_MS = 20_000;
+
+type Batch = { id: number; count: number; text: string };
+type Next = { mode: string | null; session_id: string | null; batch: Batch | null };
+
+type Relay = {
+  next: (sessionId: string) => Promise<Next>;
+  renew: (batch: number) => Promise<unknown>;
+  ack: (batch: number) => Promise<unknown>;
+  release: (batch: number, detach: boolean) => Promise<unknown>;
+};
+
+export const register: Register = (on) => {
+  on("session.start", async ($, e, next) => {
+    const started = await next(e);
+    // The loop runs for the life of the session; a failure only stops it.
+    void run($, e.isInteractive).catch(() => undefined);
+    return started;
+  });
+};
+
+// In an interactive session with no surface, this process hosts the agents
+// view: the conversation moved to another process, and a prompt submitted
+// here is never answered.
+async function isHost($: EngineInterface, isInteractive: boolean): Promise<boolean> {
+  return isInteractive && (await $.session.surfaces()).length === 0;
+}
+
+async function run($: EngineInterface, isInteractive: boolean): Promise<void> {
+  const relay = connect($, await relaySocket($));
+  let retry = RETRY_MIN_MS;
+  for (;;) {
+    if (await isHost($, isInteractive)) {
+      await $.clock.sleep(HOST_RECHECK_MS);
+      continue;
+    }
+    const asked = await $.clock.now();
+    let reply: Next;
+    try {
+      reply = await relay.next(await $.session.id());
+      retry = RETRY_MIN_MS;
+    } catch {
+      await $.clock.sleep(retry);
+      retry = Math.min(retry * 2, RETRY_MAX_MS);
+      continue;
+    }
+    if (reply.batch) {
+      await deliver($, relay, reply.batch, isInteractive);
+    } else if (reply.mode === "push") {
+      await $.clock.sleep(PUSH_RECHECK_MS);
+    } else if ((await $.clock.now()) - asked < POLL_MIN_MS) {
+      await $.clock.sleep(POLL_MIN_MS);
+    }
+  }
+}
+
+// Submit one batch, and tell the relay how it went: ack after the prompt
+// went in, release if it did not, so that the items wait for catch_up.
+async function deliver(
+  $: EngineInterface,
+  relay: Relay,
+  batch: Batch,
+  isInteractive: boolean,
+): Promise<void> {
+  if (await isHost($, isInteractive)) {
+    await relay.release(batch.id, true).catch(() => undefined);
+    return;
+  }
+  // The submit waits while a turn runs: on builds with no `wait: false`
+  // until the turn ends. The lease must outlive that wait.
+  let released = false;
+  const renew = $.clock.every(RENEW_MS, () => {
+    void (async () => {
+      if (released) return;
+      if (await isHost($, isInteractive)) {
+        released = true;
+        await relay.release(batch.id, true);
+      } else {
+        await relay.renew(batch.id);
+      }
+    })().catch(() => undefined);
+  });
+  let entered: boolean;
+  try {
+    const result = await $.prompt.submit({ text: batch.text, wait: false });
+    entered = result.drop === undefined;
+  } catch {
+    entered = false;
+  } finally {
+    renew.cancel();
+  }
+  if (released) return;
+  try {
+    if (entered) await relay.ack(batch.id);
+    else await relay.release(batch.id, false);
+  } catch {
+    // The relay restarted or went away. Its items stay unacked on the
+    // server, which sends them again.
+  }
+}
+
+// The relay's socket: <state dir>/<Claude Code pid>.mod.sock, where the state
+// dir is $XDG_RUNTIME_DIR/claude-notifications, else
+// ${TMPDIR:-/tmp}/claude-notifications-<uid> (../lib/session_state.py).
+async function relaySocket($: EngineInterface): Promise<string> {
+  // The parent of a command that this process runs is this process. Later
+  // builds give CLAUDE_PID through $.process.hookEnv, but 2.1.301 refuses to
+  // load a module that names it.
+  const ids = await $.process.run(["sh", "-c", 'echo "$PPID $(id -u)"']);
+  const [pid, uid] = ids.stdout.trim().split(" ");
+  if (!pid || !/^\d+$/.test(pid)) throw new Error("no Claude Code pid");
+  const runtime = await $.env.get("XDG_RUNTIME_DIR");
+  const temp = ((await $.env.get("TMPDIR")) || "/tmp").replace(/\/+$/, "") || "/tmp";
+  const dir = runtime ? `${runtime}/claude-notifications` : `${temp}/claude-notifications-${uid}`;
+  return `${dir}/${pid}.mod.sock`;
+}
+
+function connect($: EngineInterface, socketPath: string): Relay {
+  const call = async (path: string, init: { body?: string; timeoutMs: number }) => {
+    const res = await $.http.fetch(`http://subspace-relay${path}`, {
+      method: init.body === undefined ? "GET" : "POST",
+      body: init.body,
+      timeoutMs: init.timeoutMs,
+      socketPath,
+    });
+    if (!res.ok) throw new Error(`the relay answered ${res.status}`);
+    return JSON.parse(res.text);
+  };
+  const post = (path: string, body: object) =>
+    call(path, { body: JSON.stringify(body), timeoutMs: CALL_TIMEOUT_MS });
+  return {
+    next: (sessionId) =>
+      call(`/next?wait=${POLL_WAIT_SECONDS}&session=${encodeURIComponent(sessionId)}`, {
+        timeoutMs: POLL_TIMEOUT_MS,
+      }),
+    renew: (batch) => post("/renew", { batch }),
+    ack: (batch) => post("/ack", { batch }),
+    release: (batch, detach) => post("/release", { batch, detach }),
+  };
+}

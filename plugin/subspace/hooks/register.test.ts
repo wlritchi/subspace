@@ -1,0 +1,163 @@
+// Tests of the subspace hooks module: `claude plugin test plugin/subspace`.
+// The hooks here stand for the engine and for the relay's socket.
+import type { On } from "claude-code";
+import { expect, mock, test } from "claude-code/testing";
+
+type MockClock = ReturnType<typeof mock.clock>;
+type Call = { method: string; path: string; body: unknown; socketPath?: string };
+type Setup = {
+  // The replies to /next, in order. After the last, a poll waits an hour.
+  replies: object[];
+  surfaces?: string[];
+  env?: Record<string, string>;
+  submit?: (text: string) => object;
+};
+
+const BATCH = {
+  id: 7,
+  count: 1,
+  text: '<subspace kind="message" severity="high" count="1">\nhi\n</subspace>',
+};
+const RUN = {
+  exitCode: 0,
+  stdout: "",
+  stderr: "",
+  isStdoutTruncated: false,
+  isStderrTruncated: false,
+};
+const START = { cwd: "/w", surface: "terminal", isInteractive: true } as const;
+
+function world(on: On, setup: Setup) {
+  const clock: MockClock = mock.clock(on);
+  mock.env(on, setup.env ?? { XDG_RUNTIME_DIR: "/run/user/1000" });
+  const calls: Call[] = [];
+  const submitted: { text: string; wait: boolean | undefined }[] = [];
+  const ran: string[][] = [];
+  on("session.start", (_, e) => ({ cwd: e.cwd }));
+  on("session.id", () => ({ value: "sess-1" }));
+  on("session.surfaces", () => ({ value: (setup.surfaces ?? ["terminal"]) as never }));
+  on("process.run", (_, e) => {
+    ran.push([...e.argv]);
+    return { value: { ...RUN, stdout: "5151 1000\n" } };
+  });
+  on("prompt.submit", (_, e) => {
+    submitted.push({ text: e.text, wait: (e as { wait?: boolean }).wait });
+    return (setup.submit?.(e.text) ?? { text: e.text }) as never;
+  });
+  on("http.fetch", async (_, e) => {
+    const url = new URL(e.url);
+    const init = e.init ?? {};
+    const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({
+      method: init.method ?? "GET",
+      path: url.pathname + url.search,
+      body,
+      socketPath: init.socketPath,
+    });
+    let reply: object = { ok: true };
+    if (url.pathname === "/next") {
+      const next = setup.replies.shift();
+      if (next === undefined) {
+        await clock.sleep(3_600_000);
+        reply = { mode: "mod", session_id: "sess-1", batch: null };
+      } else {
+        reply = next;
+      }
+    }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(reply) } };
+  });
+  return { clock, calls, submitted, ran };
+}
+
+test("a batch is submitted into the running turn, then acked", async ($, on) => {
+  const w = world(on, { replies: [{ mode: "mod", session_id: "sess-1", batch: BATCH }] });
+  await $.session.start(START);
+  await w.clock.settle();
+
+  expect(w.submitted).toEqual([{ text: BATCH.text, wait: false }]);
+  expect(w.calls[0]?.path).toBe("/next?wait=25&session=sess-1");
+  expect(w.calls[0]?.socketPath).toBe("/run/user/1000/claude-notifications/5151.mod.sock");
+  expect(w.calls[1]).toMatchObject({ method: "POST", path: "/ack", body: { batch: 7 } });
+});
+
+test("a channel session submits nothing", async ($, on) => {
+  const w = world(on, { replies: [{ mode: "push", session_id: "sess-1", batch: null }] });
+  await $.session.start(START);
+  await w.clock.settle();
+
+  expect(w.submitted).toEqual([]);
+  expect(w.calls.filter((c) => c.path.startsWith("/next"))).toHaveLength(1);
+  await w.clock.advance(60_000);
+  expect(w.calls.filter((c) => c.path.startsWith("/next"))).toHaveLength(2);
+});
+
+test("the host of the agents view does not poll", async ($, on) => {
+  const w = world(on, {
+    replies: [{ mode: "mod", session_id: "sess-1", batch: BATCH }],
+    surfaces: [],
+  });
+  await $.session.start(START);
+  await w.clock.settle();
+  await w.clock.advance(20_000);
+
+  expect(w.calls).toEqual([]);
+  expect(w.submitted).toEqual([]);
+});
+
+test("a session with no person at the prompt delivers", async ($, on) => {
+  const w = world(on, {
+    replies: [{ mode: "mod", session_id: "sess-1", batch: BATCH }],
+    surfaces: [],
+  });
+  await $.session.start({ cwd: "/w", surface: null, isInteractive: false });
+  await w.clock.settle();
+
+  expect(w.submitted).toHaveLength(1);
+});
+
+test("a prompt that a hook drops is released, not acked", async ($, on) => {
+  const w = world(on, {
+    replies: [{ mode: "mod", session_id: "sess-1", batch: BATCH }],
+    submit: () => ({ drop: "not now" }),
+  });
+  await $.session.start(START);
+  await w.clock.settle();
+
+  expect(w.calls[1]).toMatchObject({ path: "/release", body: { batch: 7, detach: false } });
+  expect(w.calls.some((c) => c.path === "/ack")).toBe(false);
+});
+
+test("with no XDG_RUNTIME_DIR the socket is under TMPDIR, by uid", async ($, on) => {
+  const w = world(on, {
+    replies: [{ mode: "mod", session_id: "sess-1", batch: null }],
+    env: { TMPDIR: "/var/tmp/" },
+  });
+  await $.session.start(START);
+  await w.clock.settle();
+
+  expect(w.ran).toEqual([["sh", "-c", 'echo "$PPID $(id -u)"']]);
+  expect(w.calls[0]?.socketPath).toBe("/var/tmp/claude-notifications-1000/5151.mod.sock");
+});
+
+test("no relay: the module tries again, less often each time", async ($, on) => {
+  const clock = mock.clock(on);
+  mock.env(on, { XDG_RUNTIME_DIR: "/run/user/1000" });
+  let polls = 0;
+  on("session.start", (_, e) => ({ cwd: e.cwd }));
+  on("session.id", () => ({ value: "sess-1" }));
+  on("session.surfaces", () => ({ value: ["terminal"] as never }));
+  on("process.run", () => ({ value: { ...RUN, stdout: "4242 1000\n" } }));
+  on("http.fetch", () => {
+    polls++;
+    throw new Error("ENOENT");
+  });
+  await $.session.start(START);
+  await clock.settle();
+  expect(polls).toBe(1);
+  await clock.advance(2_000);
+  expect(polls).toBe(2);
+  await clock.advance(2_000);
+  expect(polls).toBe(2);
+  await clock.advance(2_000);
+  expect(polls).toBe(3);
+});

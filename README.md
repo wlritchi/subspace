@@ -28,14 +28,20 @@ claude plugin marketplace add wlritchi/subspace
 claude plugin install subspace@subspace
 ```
 
-The relay pushes events into the session only if Claude Code loads it as a
-channel:
+Messages, PR updates and callbacks reach the session on their own. If Claude
+Code loads the relay as a channel, they arrive as channel events:
 
 ```bash
 claude --dangerously-load-development-channels plugin:subspace@subspace
 ```
 
-Without the flag, the agent gets its updates from the `catch_up` tool. A relay
+In any other session, the plugin's hooks module (`hooks/register.ts`) submits
+them as prompts from the subspace plugin, in `<subspace>` blocks
+([spec](docs/specs/2026-12-15-mod-transport.md)). This covers `claude --bg`,
+resumes from the launcher and sessions dispatched from the agents view, with
+no launch flags. Before 2.1.337, an item that arrives during a turn waits for
+the turn to end. Where an organization's policy turns off plugin modules, the
+agent gets its updates from the `catch_up` tool. A relay
 and a server on one machine need no setup. For a remote server, set the
 plugin's `server_url` and `token` options, or write the configuration files
 (see [Remote server](#remote-server)). The options win over the files.
@@ -91,6 +97,12 @@ UV_PYTHON=3.12 uv run -qs tests/run.py   # the image's Python version
 The plugin's relay uses version 1 of the MCP SDK, so its tests have their own
 environment. `tests/run.py` runs them, or run them alone with
 `uv run -qs tests/relay/run.py`.
+
+The plugin's hooks module has tests of its own, which need Claude Code:
+
+```bash
+claude plugin test plugin/subspace
+```
 
 ## Run
 

@@ -8,7 +8,7 @@
     {
       "name": "subspace",
       "source": "./plugin/subspace",
-      "description": "Connect each Claude Code session to a subspace server: agent messages, PR updates, and scheduled callbacks arrive as channel events"
+      "description": "Connect each Claude Code session to a subspace server: agent messages, PR updates, and scheduled callbacks arrive as channel events, or else as prompts from the plugin"
     }
   ]
 }

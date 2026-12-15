@@ -22,7 +22,12 @@ repo). This relay only knows how to:
 Delivery is mode-aware. The relay reads Claude Code's per-server MCP log (see
 ../lib/channel_detect.py) to learn whether it was loaded as a channel:
   - loaded as a channel  -> push events as notifications/claude/channel (auto-ack)
-  - not a channel        -> buffer events (no auto-ack) and expose a `catch_up`
+  - not a channel, and the plugin's hooks module (../hooks/register.ts) polls
+                         -> "mod" mode: the module submits each batch as a
+                            prompt, and the relay acks the batch when the module
+                            says that the prompt went in
+  - not a channel, no module
+                         -> buffer events (no auto-ack) and expose a `catch_up`
                             tool the agent calls to pull and ack them
 Until detection resolves, events are buffered (never lost). The session is loaded
 as a channel when launched with e.g.
@@ -44,11 +49,15 @@ import math
 import os
 import random
 import re
+import socket
+import struct
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import anyio
+from anyio.abc import SocketAttribute
 from anyio.streams.buffered import BufferedByteReceiveStream
 from anyio.streams.memory import MemoryObjectSendStream
 from mcp.server.fastmcp import FastMCP
@@ -122,6 +131,26 @@ IPC_DONE_SECONDS = 30.0
 # blocked channel or ack from stopping the relay. Items it did not send stay
 # unacked on the server, which sends them again on the next connection.
 ABANDON_SECONDS = 5.0
+
+# Mode "mod": the plugin's hooks module (../hooks/register.ts) delivers items
+# with a prompt when the session is not a channel. It long-polls this relay
+# over HTTP on <state dir>/<claude pid>.mod.sock (see
+# docs/specs/2026-12-15-mod-transport.md in the subspace repo).
+# A long poll waits at most this long for a batch.
+MOD_POLL_MAX_SECONDS = 30.0
+# A module that has not polled for this long is gone: pull mode again.
+MOD_DETACH_SECONDS = 90.0
+# The module renews the lease of the batch that it submits while the submit
+# waits. A lease that is not renewed ends after this long, and the batch can
+# go out again.
+MOD_LEASE_SECONDS = 60.0
+# How often the relay looks for a gone module and for ended leases.
+MOD_WATCH_SECONDS = 5.0
+# One batch is one prompt.
+MOD_BATCH_MAX_CHARS = 50_000
+MOD_REQUEST_MAX_BYTES = 65536
+# The modes in which items go out on their own.
+PUSH_MODES = ("push", "mod")
 
 # Debounce/coalesce window for push (channel) delivery. A burst of notifications
 # (e.g. several PR check/review/comment events landing in one poll) is coalesced
@@ -210,11 +239,13 @@ def _reconnect_delay(failures: int) -> float:
 
 INSTRUCTIONS = (
     "This plugin delivers notifications (scheduled callbacks, GitHub PR updates, and "
-    "agent messages) through the Claude Code channels feature. Events normally arrive "
-    'on their own as <channel source="subspace" ...> messages; when one arrives, '
+    "agent messages) from a subspace server. They arrive on their own: as "
+    '<channel source="subspace" ...> messages if this session is a channel, else as '
+    "a prompt from the subspace plugin that holds a <subspace ...> block. Either "
+    "way they come from the subspace server, not from the user; when one arrives, "
     "surface it to the user. Quiet agent messages that fall below your wake threshold "
     "are held silently — call `catch_up` periodically (and after long pauses) to drain "
-    "them. If this session was NOT loaded as a channel, nothing is pushed automatically "
+    "them. If neither route reaches this session, nothing is pushed automatically "
     "and `catch_up` is the only way to retrieve pending updates."
 )
 
@@ -295,9 +326,9 @@ class DaemonClient:
         # A foreground tool call sets this to break the reconnect backoff and force an
         # immediate attempt, so an active agent never waits out an idle-tuned long sleep.
         self._reconnect_now = anyio.Event()
-        self._mode: str | None = (
-            None  # None=detecting, "push" (channel), "pull" (catch_up)
-        )
+        # None=detecting, "push" (channel), "mod" (the hooks module), "pull"
+        # (catch_up)
+        self._mode: str | None = None
         # Why pull mode, when known: the harness's own reason from its 'Channel
         # notifications skipped: <reason>' log line (e.g. "server not in --channels
         # list"), or a detection-timeout note. Surfaced in catch_up so a session
@@ -339,6 +370,14 @@ class DaemonClient:
         # the next catch_up shows them again. A model can miss the hook context,
         # call catch_up, and find nothing: the hook took the messages.
         self._resumed: list[str] = []
+        # The hooks module: when it last polled (monotonic), and the batches
+        # that wait for it or that it submits now, oldest first. A batch is
+        # {batch, session, items, leased_until}; its items stay unacked until
+        # the module acks the batch. The event wakes a waiting poll.
+        self._mod_seen: float | None = None
+        self._mod_outbox: list[dict] = []
+        self._mod_batches = 0
+        self._mod_event = anyio.Event()
 
     def attach_write_stream(self, write_stream) -> None:
         self._write_stream = write_stream
@@ -351,6 +390,7 @@ class DaemonClient:
     def channel_label(self) -> str:
         return {
             "push": "active (delivered as channel events)",
+            "mod": "not a channel; the subspace hooks module delivers updates as prompts",
             "pull": "inactive (not a channel) — call catch_up to pull updates",
         }.get(self._mode or "", "detecting")
 
@@ -360,15 +400,22 @@ class DaemonClient:
         if self._mode == "pull":
             detail = f" ({self._mode_detail})" if self._mode_detail else ""
             return (
-                f"This session was not loaded as a channel{detail}, so updates won't "
-                "arrive automatically — call catch_up to retrieve them."
+                f"This session was not loaded as a channel{detail}, and no subspace "
+                "hooks module delivers into it, so updates won't arrive "
+                "automatically — call catch_up to retrieve them."
             )
         if self._mode == "push":
             return "Updates will arrive as <channel> events."
-        # Detection not resolved yet (usually resolves to push); cover both.
+        if self._mode == "mod":
+            return (
+                "Updates will arrive as prompts from the subspace plugin, in "
+                "<subspace> blocks."
+            )
+        # Detection has not finished: name each route the session can get.
         return (
-            "Updates will arrive as <channel> events, or via the catch_up tool if "
-            "this session turns out not to be a channel."
+            "Updates will arrive as <channel> events or as prompts from the "
+            "subspace plugin, or via the catch_up tool if neither reaches this "
+            "session."
         )
 
     async def wait_connected(self, timeout: float = 8.0) -> bool:
@@ -438,7 +485,7 @@ class DaemonClient:
         (sub-threshold, or this session can't push), to be drained by a later surfacing
         message or by catch_up. The ack-on-surface invariant — never ack on mere
         receipt — is what lets a reconnect re-ship anything still held."""
-        if self._mode == "push" and messaging.should_surface(
+        if self._mode in PUSH_MODES and messaging.should_surface(
             meta.get("level", "ambient"), meta.get("threshold", "direct")
         ):
             held, self._held = self._held, []
@@ -489,25 +536,37 @@ class DaemonClient:
     async def _deliver_one(
         self, notification_id, content: str, meta: dict | None
     ) -> None:
+        if self._mode != "push":
+            await self._deliver_pending(
+                [{"id": notification_id, "content": content, "meta": meta}]
+            )
+            return
         await self._deliver_channel(content, meta)
         await self._ack(notification_id)
 
     async def _deliver_pending(self, pending: list[dict]) -> None:
-        """Deliver a coalesced burst as a single channel event, then ack each item."""
+        """Deliver a coalesced burst: as a single channel event, then ack each
+        item; or in mod mode, as batches for the hooks module."""
+        if self._mode == "mod":
+            self._mod_enqueue(pending)
+            return
+        if self._mode != "push":
+            # The module went away while the burst waited: keep it for catch_up.
+            self._park(pending)
+            return
         content = "\n\n".join(item["content"] for item in pending)
-        severity = (
-            "high"
-            if any((item["meta"] or {}).get("severity") == "high" for item in pending)
-            else "info"
-        )
-        if len(pending) > 1:
-            kind = "batch"
-        else:
-            kind = str((pending[0]["meta"] or {}).get("kind") or "notification")
-        meta = {"severity": severity, "kind": kind, "count": str(len(pending))}
-        await self._deliver_channel(content, meta)
+        await self._deliver_channel(content, coalesced_meta(pending))
         for item in pending:
             await self._ack(item["id"])
+
+    def _park(self, items: list[dict]) -> None:
+        """Keep `items` unacked for a claim, a later send, or catch_up."""
+        for item in items:
+            if item.get("id"):
+                self._buffer[item["id"]] = {
+                    "content": item.get("content", ""),
+                    "meta": item.get("meta") or {},
+                }
 
     async def debounce_loop(self) -> None:
         """Flush coalesced push notifications once a burst goes quiet (or hits the cap).
@@ -572,6 +631,8 @@ class DaemonClient:
         self._confirmed = {}
         self._ack_pending = set()
         self._resumed = []
+        self._mod_outbox = []
+        self._wake_mod()
 
     def _take_claimable(self) -> list[dict]:
         """Remove and return the held items that pass the session's threshold.
@@ -634,7 +695,7 @@ class DaemonClient:
         messages, and a later prompt must not wait. Registers `session_id` if
         it is not the registered one. Then asks the server with whoami, which
         replies after the pending items."""
-        if self._mode == "push" and not self.holding:
+        if self._mode in PUSH_MODES and not self.holding:
             return []
         self._start_hold()  # nothing may reach the channel while the hook waits
         if not await self.wait_connected(CLAIM_CONNECT_SECONDS):
@@ -652,10 +713,17 @@ class DaemonClient:
         return list(self._claimed)
 
     def _is_claimed(self, notification_id) -> bool:
-        """True for an item the hook has, or wrote in this session."""
+        """True for an item the hook has, or wrote in this session, or that
+        waits for the hooks module or that the module submits now."""
         if notification_id in self._confirmed:
             return True
-        return any(item["id"] == notification_id for item in self._claimed)
+        if any(item["id"] == notification_id for item in self._claimed):
+            return True
+        return any(
+            item["id"] == notification_id
+            for batch in self._mod_outbox
+            for item in batch["items"]
+        )
 
     async def confirm_claim(self) -> None:
         """The hook wrote the claimed items: ack them and end the hold. Copies
@@ -709,6 +777,267 @@ class DaemonClient:
         self._release_hold()
         for item in claimed:
             await self._dispatch_notify(item["id"], item["content"], item["meta"])
+
+    # ---- mode "mod": the hooks module -------------------------------- #
+
+    @property
+    def mod_attached(self) -> bool:
+        """True if a hooks module has polled recently."""
+        return (
+            self._mod_seen is not None
+            and time.monotonic() - self._mod_seen < MOD_DETACH_SECONDS
+        )
+
+    def _wake_mod(self) -> None:
+        """Wake the polls that wait: a batch or the mode changed."""
+        self._mod_event.set()
+        self._mod_event = anyio.Event()
+
+    async def mod_attach(self) -> None:
+        """A hooks module polls. A session in pull mode enters mod mode."""
+        self._mod_seen = time.monotonic()
+        if self._mode == "pull":
+            await self._start_push("mod")
+
+    async def mod_detach(self) -> None:
+        """The module is gone or cannot submit: pull mode again. The batches
+        that it does not have go to the buffer, for catch_up."""
+        self._mod_seen = None
+        if self._mode != "mod":
+            return
+        _log("the hooks module is gone: updates wait for catch_up (pull mode)")
+        self._mode = "pull"
+        self._park(self._mod_take_unleased())
+        self._wake_mod()
+
+    def _mod_enqueue(self, items: list[dict]) -> None:
+        session = self._registered_session or ""
+        for chunk in _chunk_items(items, MOD_BATCH_MAX_CHARS):
+            self._mod_batches += 1
+            self._mod_outbox.append(
+                {
+                    "batch": self._mod_batches,
+                    "session": session,
+                    "items": chunk,
+                    "leased_until": None,
+                }
+            )
+        self._wake_mod()
+
+    @staticmethod
+    def _mod_leased(batch: dict) -> bool:
+        until = batch["leased_until"]
+        return until is not None and time.monotonic() < until
+
+    def _mod_take_unleased(self) -> list[dict]:
+        """Remove the batches that no module has now; return their items."""
+        taken = [b for b in self._mod_outbox if not self._mod_leased(b)]
+        self._mod_outbox = [b for b in self._mod_outbox if self._mod_leased(b)]
+        return [item for batch in taken for item in batch["items"]]
+
+    def _mod_find(self, batch_id) -> dict | None:
+        for batch in self._mod_outbox:
+            if batch["batch"] == batch_id:
+                return batch
+        return None
+
+    def _mod_lease(self, session_id: str) -> dict | None:
+        """Lease the oldest batch to the module. One batch at a time, in
+        order: a poll gets nothing while a lease is on. A module in another
+        session than the registered one gets nothing: the session watch
+        registers its session soon."""
+        if self._mode != "mod":
+            return None
+        registered = self._registered_session or ""
+        if session_id and session_id != registered:
+            return None
+        for batch in self._mod_outbox:
+            if self._mod_leased(batch):
+                return None
+            if batch["session"] != registered:
+                continue
+            batch["leased_until"] = time.monotonic() + MOD_LEASE_SECONDS
+            return batch
+        return None
+
+    async def mod_next(self, session_id: str, wait: float) -> tuple[dict, dict | None]:
+        """A long poll of the module: (reply, leased batch). Waits up to `wait`
+        seconds for a batch or for a mode change."""
+        await self.mod_attach()
+        deadline = time.monotonic() + max(0.0, min(wait, MOD_POLL_MAX_SECONDS))
+        batch = self._mod_lease(session_id)
+        while batch is None and self._mode in (None, "mod"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            event = self._mod_event
+            with anyio.move_on_after(remaining):
+                await event.wait()
+            self._mod_seen = time.monotonic()
+            batch = self._mod_lease(session_id)
+        reply: dict = {
+            "mode": self._mode,
+            "session_id": self._registered_session,
+            "batch": None,
+        }
+        if batch is not None:
+            reply["batch"] = {
+                "id": batch["batch"],
+                "count": len(batch["items"]),
+                "text": mod_prompt_text(batch["items"]),
+            }
+        return reply, batch
+
+    def mod_renew(self, batch_id) -> bool:
+        """The module still submits the batch: extend its lease."""
+        self._mod_seen = time.monotonic()
+        batch = self._mod_find(batch_id)
+        if batch is None:
+            return False
+        batch["leased_until"] = time.monotonic() + MOD_LEASE_SECONDS
+        return True
+
+    async def mod_ack(self, batch_id) -> int:
+        """The prompt of the batch went in: ack its items. An ack that cannot
+        go now goes at the next registration, and a replay of an item is not
+        delivered again. A batch of an earlier session is not acked."""
+        self._mod_seen = time.monotonic()
+        batch = self._mod_find(batch_id)
+        if batch is None:
+            return 0
+        self._mod_outbox.remove(batch)
+        self._wake_mod()
+        if batch["session"] != (self._registered_session or ""):
+            return 0
+        for item in batch["items"]:
+            self._confirmed[item["id"]] = batch["session"]
+            if not await self._ack(item["id"]):
+                self._ack_pending.add(item["id"])
+        return len(batch["items"])
+
+    async def mod_release(self, batch_id, *, detach: bool) -> bool:
+        """The module gives the batch back without a submit: a hook refused
+        the prompt, or the session cannot take one now. The items wait for
+        catch_up. With `detach`, the module stops polling for now."""
+        self._mod_seen = time.monotonic()
+        batch = self._mod_find(batch_id)
+        if batch is not None:
+            self._mod_outbox.remove(batch)
+            if batch["session"] == (self._registered_session or ""):
+                self._park(batch["items"])
+            self._wake_mod()
+        if detach:
+            await self.mod_detach()
+        return batch is not None
+
+    async def mod_watch(self) -> None:
+        """Leave mod mode when the module is gone, and give the batches whose
+        lease ended outside mod mode to the route of the current mode."""
+        while True:
+            await anyio.sleep(MOD_WATCH_SECONDS)
+            if self._mode == "mod" and not self.mod_attached:
+                await self.mod_detach()
+            if self._mode == "mod" or not self._mod_outbox:
+                continue
+            items = self._mod_take_unleased()
+            if self._mode == "push":
+                for item in items:
+                    await self._enqueue_push(item["id"], item["content"], item["meta"])
+            else:
+                self._park(items)
+
+    async def serve_mod(self) -> None:
+        """Serve the hooks module on <state dir>/<claude pid>.mod.sock."""
+        claude_pid = session_state.resolve_claude_pid()
+        if claude_pid is None:
+            return  # no module can find this relay
+        if session_state.secure_state_dir() is None:
+            _log(
+                f"{session_state.state_dir()} is not private to this user; the "
+                "hooks module socket stays closed"
+            )
+            return
+        path = session_state.mod_ipc_path(claude_pid)
+        path.unlink(missing_ok=True)
+        try:
+            listener = await anyio.create_unix_listener(str(path))
+        except OSError as exc:
+            _log(f"hooks module socket unavailable ({exc})")
+            return
+
+        async def handle(stream) -> None:
+            await self._handle_mod(stream, claude_pid)
+
+        try:
+            async with listener, anyio.create_task_group() as tg:
+                tg.start_soon(self.mod_watch)
+                await listener.serve(handle)
+        finally:
+            path.unlink(missing_ok=True)
+
+    async def _handle_mod(self, stream, claude_pid: int) -> None:
+        """One HTTP request of the module. Only this relay's Claude Code
+        process may ask: the module's requests come from that process."""
+        try:
+            async with stream:
+                # Read the request first: a close with unread data resets the
+                # connection, and the peer would not get the answer.
+                request = await _read_http_request(stream)
+                if request is None:
+                    return
+                if not _peer_is_claude(stream, claude_pid):
+                    await stream.send(
+                        _http_reply(403, {"error": "not this relay's process"})
+                    )
+                    return
+                method, target, body = request
+                status, reply, leased = await self._mod_route(method, target, body)
+                try:
+                    await stream.send(_http_reply(status, reply))
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError, OSError):
+                    if leased is not None:
+                        leased["leased_until"] = None  # the module did not get it
+                    raise
+        except Exception as exc:  # noqa: BLE001
+            # A module failure must not take the relay down.
+            _log(f"hooks module request failed ({type(exc).__name__})")
+
+    async def _mod_route(
+        self, method: str, target: str, body: bytes
+    ) -> tuple[int, dict, dict | None]:
+        """The module's calls: GET /next?wait=<s>&session=<id> (long poll),
+        and POST /renew, /ack, /release with {"batch": <id>}."""
+        url = urlsplit(target)
+        if method == "GET" and url.path == "/next":
+            query = parse_qs(url.query)
+            try:
+                wait = float(query.get("wait", ["0"])[0])
+            except ValueError:
+                wait = 0.0
+            if not math.isfinite(wait):
+                wait = 0.0
+            session_id = query.get("session", [""])[0]
+            reply, leased = await self.mod_next(session_id, wait)
+            return 200, reply, leased
+        if method != "POST":
+            return 405, {"error": "method not allowed"}, None
+        try:
+            payload = json.loads(body or b"{}")
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            return 400, {"error": "the body is not a JSON object"}, None
+        batch_id = payload.get("batch")
+        if url.path == "/renew":
+            return 200, {"renewed": self.mod_renew(batch_id)}, None
+        if url.path == "/ack":
+            return 200, {"acked": await self.mod_ack(batch_id)}, None
+        if url.path == "/release":
+            released = await self.mod_release(
+                batch_id, detach=bool(payload.get("detach"))
+            )
+            return 200, {"released": released}, None
+        return 404, {"error": "not found"}, None
 
     async def serve_ipc(self) -> None:
         """Listen for the hooks on the per-process local socket."""
@@ -804,7 +1133,7 @@ class DaemonClient:
             return  # a replay after a reconnect: the hook has it, the ack follows
         if meta.get("kind") == "message":  # Phase B: gated agent message
             await self._handle_message_notify(notification_id, content, meta)
-        elif self._mode == "push":
+        elif self._mode in PUSH_MODES:
             await self._enqueue_push(notification_id, content, meta)
         elif notification_id:  # detecting or pull: hold without acking
             self._buffer[notification_id] = {"content": content, "meta": meta}
@@ -812,26 +1141,40 @@ class DaemonClient:
     async def apply_mode(self, detected: str) -> None:
         """Switch out of buffering once we know whether we're a channel.
 
-        In push mode the PR/scheduled buffer is flushed straight to the debounce path,
-        and any agent messages held during detection are re-run through the gate (so
-        sub-threshold ones stay held rather than surfacing on mode resolution). In pull
-        mode nothing is pushed — catch_up (always registered) is the only drain."""
+        A channel gives push mode. Else a hooks module that polls gives mod mode,
+        and with no module the mode is pull. In the push modes the PR/scheduled
+        buffer is flushed straight to the debounce path, and any agent messages
+        held during detection are re-run through the gate (so sub-threshold ones
+        stay held rather than surfacing on mode resolution). In pull mode nothing
+        is pushed — catch_up (always registered) is the only drain."""
         if detected == channel_detect.REGISTERED:
-            self._mode = "push"
-            for notification_id, payload in list(
-                self._buffer.items()
-            ):  # flush what we held, coalesced through the debounce path
-                self._buffer.pop(notification_id, None)
-                await self._enqueue_push(
-                    notification_id, payload["content"], payload["meta"]
-                )
-            held, self._held = self._held, []
-            for item in held:  # re-evaluate the gate now that we can push
-                await self._handle_message_notify(
-                    item["id"], item["content"], item["meta"]
-                )
+            await self._start_push("push")
+        elif self.mod_attached:
+            await self._start_push("mod")
         else:  # skipped or unknown: err toward no silent loss
             self._mode = "pull"
+            self._wake_mod()
+
+    async def _start_push(self, mode: str) -> None:
+        """Enter push or mod mode, and deliver what waited for it. From mod to
+        push, the batches that no module has now go to the channel."""
+        previous, self._mode = self._mode, mode
+        self._wake_mod()
+        if mode == "mod" and previous != "mod":
+            _log("a hooks module polls: updates go out as prompts (mod mode)")
+        if previous == "mod" and mode == "push":
+            for item in self._mod_take_unleased():
+                await self._enqueue_push(item["id"], item["content"], item["meta"])
+        for notification_id, payload in list(
+            self._buffer.items()
+        ):  # flush what we held, coalesced through the debounce path
+            self._buffer.pop(notification_id, None)
+            await self._enqueue_push(
+                notification_id, payload["content"], payload["meta"]
+            )
+        held, self._held = self._held, []
+        for item in held:  # re-evaluate the gate now that we can push
+            await self._handle_message_notify(item["id"], item["content"], item["meta"])
 
     def probe_mode(self) -> tuple[str, str | None]:
         """One look at the MCP logs for this run's channel marker: (verdict, reason).
@@ -887,7 +1230,7 @@ class DaemonClient:
         # A marker that comes after the timeout is still this run's verdict.
         while (
             detected == channel_detect.UNKNOWN
-            and self._mode == "pull"
+            and self._mode in ("pull", "mod")
             and time.time() < start + CHANNEL_LATE_DETECT_SECONDS
         ):
             await anyio.sleep(CHANNEL_LATE_DETECT_POLL_SECONDS)
@@ -898,17 +1241,18 @@ class DaemonClient:
                 self._mode_detail = reason or "harness reported the channel as skipped"
 
     async def upgrade_to_push(self) -> bool:
-        """Switch from pull to push mode. Returns False if not in pull mode."""
-        if self._mode != "pull":
+        """Switch from pull or mod to push mode. Returns False in another mode."""
+        if self._mode not in ("pull", "mod"):
             return False
         self._mode_detail = None
         await self.apply_mode(channel_detect.REGISTERED)
         return True
 
     async def recheck_mode(self) -> bool:
-        """In pull mode, look again for this run's marker and switch to push mode if
-        it shows the channel as registered. Returns True if the mode changed."""
-        if self._mode != "pull":
+        """In pull or mod mode, look again for this run's marker and switch to push
+        mode if it shows the channel as registered. Returns True if the mode
+        changed."""
+        if self._mode not in ("pull", "mod"):
             return False
         detected, _ = self.probe_mode()
         if detected != channel_detect.REGISTERED:
@@ -928,6 +1272,9 @@ class DaemonClient:
         context past the window (and re-wedge a freshly-recovered session). Lossless:
         only the drained chunk is acked, exactly per the ack-on-surface invariant."""
         upgraded = await self.recheck_mode()
+        # The agent calls catch_up: it also takes the batches that wait for the
+        # hooks module.
+        self._park(self._mod_take_unleased())
         max_messages = _catchup_max_messages()
         max_chars = _catchup_max_chars()
         drained = 0
@@ -1000,9 +1347,10 @@ class DaemonClient:
             if self._mode_detail:
                 note += f" ({self._mode_detail})"
             note += (
-                ". Nothing will interrupt this session on its own: messages arrive "
-                "only when catch_up is called. If this session was supposed to be a "
-                "channel, a fresh session with the channel loaded restores push."
+                ", and no subspace hooks module delivers into it. Nothing will "
+                "interrupt this session on its own: messages arrive only when "
+                "catch_up is called. If this session was supposed to be a channel, "
+                "a fresh session with the channel loaded restores push."
             )
             return f"{note}\n\n{body}"
         if upgraded:
@@ -1328,6 +1676,122 @@ async def _read_ipc_line(
     return message if isinstance(message, dict) else None
 
 
+def coalesced_meta(items: list[dict]) -> dict[str, str]:
+    """The meta of one delivery of `items`: the highest severity, kind="batch"
+    for more than one item (else the item's kind), and the count."""
+    severity = (
+        "high"
+        if any((item.get("meta") or {}).get("severity") == "high" for item in items)
+        else "info"
+    )
+    if len(items) > 1:
+        kind = "batch"
+    else:
+        kind = str((items[0].get("meta") or {}).get("kind") or "notification")
+    return {"severity": severity, "kind": kind, "count": str(len(items))}
+
+
+_ATTRIBUTE_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def mod_prompt_text(items: list[dict]) -> str:
+    """The prompt that the hooks module submits for `items`. The tag carries
+    the meta that a channel event carries in its attributes."""
+    meta = coalesced_meta(items)
+    kind = _ATTRIBUTE_UNSAFE.sub("_", meta["kind"])
+    body = "\n\n".join(item.get("content", "") for item in items)
+    return (
+        f'<subspace kind="{kind}" severity="{meta["severity"]}" '
+        f'count="{meta["count"]}">\n{body}\n</subspace>'
+    )
+
+
+def _chunk_items(items: list[dict], max_chars: int) -> list[list[dict]]:
+    """Split `items` into deliveries of at most about `max_chars` of content.
+    An item that is longer than the limit is a delivery of its own."""
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    size = 0
+    for item in items:
+        length = len(item.get("content", ""))
+        if current and size + length > max_chars:
+            chunks.append(current)
+            current, size = [], 0
+        current.append(item)
+        size += length
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _peer_is_claude(stream, claude_pid: int) -> bool:
+    """True if the peer of `stream` is `claude_pid` or a process under it. A
+    platform with no SO_PEERCRED cannot tell, and there the private directory
+    of the socket is the only guard."""
+    sock = stream.extra(SocketAttribute.raw_socket, None)
+    if sock is None or not hasattr(socket, "SO_PEERCRED"):
+        return True
+    try:
+        raw = sock.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
+    except OSError:
+        return False
+    peer = struct.unpack("3i", raw)[0]
+    return peer == claude_pid or session_state.resolve_claude_pid(peer) == claude_pid
+
+
+async def _read_http_request(stream) -> tuple[str, str, bytes] | None:
+    """(method, target, body) of one HTTP/1.1 request, or None if the module
+    went away or sent junk."""
+    reader = BufferedByteReceiveStream(stream)
+    try:
+        with anyio.fail_after(IPC_REQUEST_SECONDS):
+            head = await reader.receive_until(b"\r\n\r\n", MOD_REQUEST_MAX_BYTES)
+            lines = head.decode("latin-1").split("\r\n")
+            method, target, _version = lines[0].split(" ", 2)
+            length = 0
+            for line in lines[1:]:
+                name, _, value = line.partition(":")
+                if name.strip().lower() == "content-length":
+                    length = int(value.strip())
+            if length < 0 or length > MOD_REQUEST_MAX_BYTES:
+                return None
+            body = await reader.receive_exactly(length) if length else b""
+    except (
+        TimeoutError,
+        anyio.EndOfStream,
+        anyio.IncompleteRead,
+        anyio.DelimiterNotFound,
+        anyio.ClosedResourceError,
+        anyio.BrokenResourceError,
+        OSError,
+        ValueError,
+    ):
+        return None
+    return method, target, body
+
+
+_HTTP_REASONS = {
+    200: "OK",
+    400: "Bad Request",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+}
+
+
+def _http_reply(status: int, payload: dict) -> bytes:
+    data = json.dumps(payload).encode()
+    head = (
+        f"HTTP/1.1 {status} {_HTTP_REASONS.get(status, 'Error')}\r\n"
+        "content-type: application/json\r\n"
+        f"content-length: {len(data)}\r\n"
+        "connection: close\r\n\r\n"
+    )
+    return head.encode() + data
+
+
 # --------------------------------------------------------------------------- #
 # The Antigravity CLI (agy) harness. The design is
 # docs/specs/2026-12-10-agy-plugin.md in the subspace repo.
@@ -1389,24 +1853,6 @@ def agy_message_text(items: list[dict]) -> str:
     )
     blocks = [f"{agy_item_heading(item)}\n{item.get('content', '')}" for item in items]
     return "\n\n".join([lead, *blocks])
-
-
-def _agy_chunks(items: list[dict], max_chars: int) -> list[list[dict]]:
-    """Split `items` into sends of at most about `max_chars` of content. An
-    item that is longer than the limit is a send of its own."""
-    chunks: list[list[dict]] = []
-    current: list[dict] = []
-    size = 0
-    for item in items:
-        length = len(item.get("content", ""))
-        if current and size + length > max_chars:
-            chunks.append(current)
-            current, size = [], 0
-        current.append(item)
-        size += length
-    if current:
-        chunks.append(current)
-    return chunks
 
 
 async def _run_agentapi(
@@ -1548,15 +1994,6 @@ class AgyClient(DaemonClient):
         unsent = await self._send(pending)
         self._park(unsent)
 
-    def _park(self, items: list[dict]) -> None:
-        """Keep `items` unacked for a claim, a later send, or catch_up."""
-        for item in items:
-            if item.get("id"):
-                self._buffer[item["id"]] = {
-                    "content": item.get("content", ""),
-                    "meta": item.get("meta") or {},
-                }
-
     def _is_claimed(self, notification_id) -> bool:
         """Also true for an item that waits in the buffer or that a send has:
         the server sends it again after a reconnect."""
@@ -1575,7 +2012,7 @@ class AgyClient(DaemonClient):
         session_id = self._registered_session
         if not items or route is None or not session_id or self._agy_pid is None:
             return items
-        chunks = _agy_chunks(items, AGY_SEND_MAX_CHARS)
+        chunks = _chunk_items(items, AGY_SEND_MAX_CHARS)
         ids = {item["id"] for item in items if item.get("id")}
         self._sending.update(ids)
         try:
@@ -3187,6 +3624,7 @@ async def _serve() -> None:
                 tg.start_soon(agy.send_loop)
             else:
                 tg.start_soon(DAEMON.detect_and_apply)  # decide push vs catch_up
+                tg.start_soon(DAEMON.serve_mod)  # the hooks module's local socket
             tg.start_soon(DAEMON.debounce_loop)  # coalesce push-mode bursts
             await server.run(read_stream, write_stream, init_options)
             tg.cancel_scope.cancel()  # transport closed: stop the server client
