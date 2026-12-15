@@ -98,6 +98,8 @@ The recipient of `session:<id>` in a DM and the key of a mention follow
   In the agents-view case the host's relay logged that it stopped using the
   old id. Against a 1.10.0 server, the relay logged that the server is too
   old.
+  With the mod transport's hooks module, which delivers the DMs as prompts,
+  `/background` on 2.1.346 and the agents view on 2.1.301 gave the same result.
 
 ## Limits
 
