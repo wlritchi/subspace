@@ -1,15 +1,20 @@
 # vim: filetype=python
-"""What the relay and the hooks of the Antigravity CLI (agy) plugin read from
-/proc: the agy process, the conversation that it has open, and the ports that
-it listens on. The design is docs/specs/2026-12-10-agy-plugin.md.
+"""What the relay and the hooks of the Antigravity CLI (agy) plugin read about
+the agy process: the process, the conversation that it has open, and the ports
+that it listens on. The design is docs/specs/2026-12-10-agy-plugin.md.
 
 agy gives its MCP servers and hooks no process id and no conversation id of
 the TUI. Each agy process holds an flock on
 ~/.gemini/antigravity-cli/presence/<conversation id>.lock for the conversation
-that it has open, so the relay finds that conversation from /proc/locks.
+that it has open, so the relay finds that conversation from the locks.
 
-Each function takes the /proc root as an argument, so that the tests can give
-fixture files.
+On Linux the data comes from /proc. With no /proc (macOS), it comes from `ps`,
+`lsof`, fcntl(F_GETLK) and libproc. macOS cannot tell which process holds an
+flock, so there the relay uses the presence files that the agy process has
+open and that have a lock.
+
+Each function takes the /proc root, and the command runner for macOS, as
+arguments, so that the tests can give fixture files and command output.
 
 stdlib only and Python 3.9, because the hooks run with the python3 on the PATH
 (tests/relay/test_unit_python_floor.py).
@@ -17,8 +22,14 @@ stdlib only and Python 3.9, because the hooks run with the python3 on the PATH
 
 from __future__ import annotations
 
+import ctypes
+import fcntl
 import os
 import stat
+import struct
+import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
 
 PROC = Path("/proc")
@@ -26,6 +37,27 @@ AGY_EXECUTABLE = "agy"
 _MAX_ANCESTOR_DEPTH = 16
 # /proc/net/tcp state of a listening socket.
 _TCP_LISTEN = "0A"
+# A hook runs `ps` before each model call: a hung command must not hold it.
+COMMAND_SECONDS = 5.0
+# PROC_PIDPATHINFO_MAXSIZE in <libproc.h>.
+_PIDPATH_MAX = 4096
+
+# Returns the output of a command, or None if it failed.
+Runner = Callable[[list[str]], "str | None"]
+# Returns the pid that holds a lock on a file, -1 for a lock whose owner is not
+# known, or None for no lock.
+LockProbe = Callable[[Path], "int | None"]
+
+
+def run_command(args: list[str]) -> str | None:
+    """The output of the command `args`, or None if it failed."""
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=COMMAND_SECONDS, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
 
 
 def agy_home() -> Path:
@@ -76,18 +108,85 @@ def is_agy(pid: int, proc: Path = PROC) -> bool:
     return comm == AGY_EXECUTABLE
 
 
-def find_agy_pid(start: int | None = None, proc: Path = PROC) -> int | None:
-    """The nearest agy ancestor of `start` (default: this process), or None."""
-    pid = _parent_pid(os.getpid() if start is None else start, proc)
+def _is_agy_command(command: str) -> bool:
+    """True if the `ps` command name is agy: a bare name or a path. A login
+    shell has a "-" before its name."""
+    return os.path.basename(command.lstrip("-")) == AGY_EXECUTABLE
+
+
+def _ps_processes(run: Runner) -> dict[int, tuple[int, str]]:
+    """The parent pid and command name of each process, from `ps`."""
+    # -ww: do not cut at the terminal width. The command name is the last
+    # column, because it can hold spaces.
+    output = run(["ps", "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
+    processes: dict[int, tuple[int, str]] = {}
+    for line in (output or "").splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3:
+            continue
+        try:
+            processes[int(fields[0])] = (int(fields[1]), fields[2].strip())
+        except ValueError:
+            continue
+    return processes
+
+
+def find_agy_pid(
+    start: int | None = None, proc: Path = PROC, run: Runner = run_command
+) -> int | None:
+    """The nearest agy ancestor of `start` (default: this process), or None.
+    The process data comes from `proc` if it exists, else from `ps`."""
+    if proc.is_dir():
+
+        def parent_of(pid: int) -> int | None:
+            return _parent_pid(pid, proc)
+
+        def agy(pid: int) -> bool:
+            return is_agy(pid, proc)
+
+    else:
+        processes = _ps_processes(run)
+
+        def parent_of(pid: int) -> int | None:
+            entry = processes.get(pid)
+            return entry[0] if entry else None
+
+        def agy(pid: int) -> bool:
+            entry = processes.get(pid)
+            return entry is not None and _is_agy_command(entry[1])
+
+    pid = parent_of(os.getpid() if start is None else start)
     seen: set[int] = set()
     for _ in range(_MAX_ANCESTOR_DEPTH):
         if pid is None or pid <= 1 or pid in seen:
             return None
-        if is_agy(pid, proc):
+        if agy(pid):
             return pid
         seen.add(pid)
-        pid = _parent_pid(pid, proc)
+        pid = parent_of(pid)
     return None
+
+
+def executable(pid: int, proc: Path = PROC) -> str | None:
+    """A path that runs the executable of `pid`, or None if it is not known.
+    On Linux, /proc/<pid>/exe runs the same file also after an update replaced
+    it. On macOS, libproc gives the path of the file."""
+    if proc.is_dir():
+        return str(proc / str(pid) / "exe")
+    if sys.platform != "darwin":
+        return None
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        pidpath = libsystem.proc_pidpath
+    except (OSError, AttributeError):
+        return None
+    pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    pidpath.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(_PIDPATH_MAX)
+    length = pidpath(pid, buffer, _PIDPATH_MAX)
+    if length <= 0:
+        return None
+    return os.fsdecode(buffer.raw[:length])
 
 
 def flock_inodes(pid: int, proc: Path = PROC) -> set[int]:
@@ -115,11 +214,87 @@ def flock_inodes(pid: int, proc: Path = PROC) -> set[int]:
     return inodes
 
 
+# The fields of struct flock, in the order of each platform.
+_FLOCK_LAYOUTS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "darwin": ("@qqihh", ("l_start", "l_len", "l_pid", "l_type", "l_whence")),
+    "linux": ("@hhqqi", ("l_type", "l_whence", "l_start", "l_len", "l_pid")),
+}
+
+
+def lock_holder(path: Path, platform: str = sys.platform) -> int | None:
+    """The owner of a lock on `path` that stops a write lock: a pid, or -1 if
+    the system does not say. None if there is no lock or the check failed.
+
+    fcntl(F_GETLK) only asks. It takes no lock, so it cannot stop agy from
+    taking one. On macOS it also sees flock locks, and gives -1 as the owner
+    when the owner is not clear. On Linux it sees only POSIX locks."""
+    layout = _FLOCK_LAYOUTS.get(platform)
+    if layout is None:
+        return None
+    layout_format, names = layout
+    request = {
+        "l_type": fcntl.F_WRLCK,
+        "l_whence": os.SEEK_SET,
+        "l_start": 0,
+        "l_len": 0,  # to the end of the file
+        "l_pid": 0,
+    }
+    packed = struct.pack(layout_format, *(request[name] for name in names))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        reply = fcntl.fcntl(fd, fcntl.F_GETLK, packed)
+    except OSError:
+        return None
+    finally:
+        # This process holds no lock on the file, so the close releases none.
+        os.close(fd)
+    result = dict(zip(names, struct.unpack(layout_format, reply)))
+    if result["l_type"] == fcntl.F_UNLCK:
+        return None
+    return result["l_pid"]
+
+
+def open_inodes(pid: int, run: Runner = run_command) -> set[int]:
+    """The inodes of the files that `pid` has open, from `lsof`."""
+    output = run(["lsof", "-n", "-P", "-w", "-p", str(pid), "-F", "i"])
+    inodes: set[int] = set()
+    for line in (output or "").splitlines():
+        if line.startswith("i"):
+            try:
+                inodes.add(int(line[1:]))
+            except ValueError:
+                continue
+    return inodes
+
+
 def locked_conversations(
-    pid: int, presence: Path | None = None, proc: Path = PROC
+    pid: int,
+    presence: Path | None = None,
+    proc: Path = PROC,
+    run: Runner = run_command,
+    probe: LockProbe = lock_holder,
 ) -> list[str]:
-    """The conversation ids whose presence lock `pid` holds."""
-    inodes = flock_inodes(pid, proc)
+    """The conversation ids whose presence lock `pid` holds.
+
+    With no `proc` (macOS), a presence file counts if `pid` has it open and it
+    has a lock whose owner is `pid` or not known. A second agy process that
+    opens the same conversation gets no lock and keeps no presence file open
+    (agy 1.5.30 on Linux), so it does not count."""
+    if proc.is_dir():
+        inodes = flock_inodes(pid, proc)
+
+        def held(path: Path) -> bool:
+            return True
+
+    else:
+        inodes = open_inodes(pid, run)
+
+        def held(path: Path) -> bool:
+            return probe(path) in (-1, pid)
+
     if not inodes:
         return []
     directory = presence_dir() if presence is None else presence
@@ -130,7 +305,7 @@ def locked_conversations(
     found: list[str] = []
     for entry in entries:
         try:
-            if entry.stat().st_ino in inodes:
+            if entry.stat().st_ino in inodes and held(entry):
                 found.append(entry.stem)
         except OSError:
             continue
@@ -138,11 +313,15 @@ def locked_conversations(
 
 
 def locked_conversation(
-    pid: int, presence: Path | None = None, proc: Path = PROC
+    pid: int,
+    presence: Path | None = None,
+    proc: Path = PROC,
+    run: Runner = run_command,
+    probe: LockProbe = lock_holder,
 ) -> str | None:
     """The conversation that the agy process `pid` has open, or None if it
     holds no presence lock, or more than one."""
-    found = locked_conversations(pid, presence, proc)
+    found = locked_conversations(pid, presence, proc, run, probe)
     return found[0] if len(found) == 1 else None
 
 
@@ -166,9 +345,27 @@ def _socket_inodes(pid: int, proc: Path) -> set[int]:
     return inodes
 
 
-def listening_ports(pid: int, proc: Path = PROC) -> set[int]:
-    """The TCP ports on which `pid` has a listening socket, from the tables of
-    its own network namespace."""
+def _lsof_listening_ports(pid: int, run: Runner) -> set[int]:
+    output = run(
+        ["lsof", "-a", "-n", "-P", "-w", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"]
+        + ["-F", "n"]
+    )
+    ports: set[int] = set()
+    for line in (output or "").splitlines():
+        # "n127.0.0.1:39107", "n[::1]:39107" or "n*:39107".
+        if not line.startswith("n"):
+            continue
+        port = line.rpartition(":")[2]
+        if port.isdigit():
+            ports.add(int(port))
+    return ports
+
+
+def listening_ports(pid: int, proc: Path = PROC, run: Runner = run_command) -> set[int]:
+    """The TCP ports on which `pid` has a listening socket: from the tables of
+    its own network namespace, or with no `proc`, from `lsof`."""
+    if not proc.is_dir():
+        return _lsof_listening_ports(pid, run)
     sockets = _socket_inodes(pid, proc)
     if not sockets:
         return set()
@@ -193,8 +390,28 @@ def listening_ports(pid: int, proc: Path = PROC) -> set[int]:
     return ports
 
 
-def process_age(pid: int, proc: Path = PROC) -> float | None:
-    """Seconds since `pid` started, or None if unknown."""
+def _parse_elapsed(text: str) -> float | None:
+    """Seconds from the `ps -o etime` format [[dd-]hh:]mm:ss."""
+    text = text.strip()
+    days = 0
+    if "-" in text:
+        day_text, _, text = text.partition("-")
+        if not day_text.isdigit():
+            return None
+        days = int(day_text)
+    parts = text.split(":")
+    if not 2 <= len(parts) <= 3 or not all(part.isdigit() for part in parts):
+        return None
+    hours, minutes, seconds = [0] * (3 - len(parts)) + [int(p) for p in parts]
+    return float(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
+
+
+def process_age(pid: int, proc: Path = PROC, run: Runner = run_command) -> float | None:
+    """Seconds since `pid` started, or None if unknown. With no `proc`, the
+    age comes from `ps`."""
+    if not proc.is_dir():
+        output = run(["ps", "-o", "etime=", "-p", str(pid)])
+        return None if output is None else _parse_elapsed(output)
     try:
         content = (proc / str(pid) / "stat").read_text(errors="replace")
         uptime = float((proc / "uptime").read_text().split()[0])

@@ -175,8 +175,8 @@ This is the id that hooks get, that names the presence lock, and that
   refused.
 - **The registered conversation.** It is the conversation whose presence lock
   the agy process holds. The relay reads `/proc/locks`, and finds the lock
-  file in the presence directory by its inode. Each `PreInvocation` hook
-  contact starts a lock check at once, so that the relay need not wait for its
+  file in the presence directory by its inode (for macOS, see "macOS"). Each
+  `PreInvocation` hook contact starts a lock check at once, so that the relay need not wait for its
   next poll. The plugin has no `SessionStart` hook: `PreInvocation` runs right
   after it, with the same ids. The relay registers an id only from the lock.
   This keeps out the conversations of subagents and
@@ -208,8 +208,8 @@ It never prints the token. A relay that refuses a route forgets it.
 A relay takes the route only if both checks pass:
 
 1. The port of the address is a listening socket of the relay's own agy
-   process (`/proc/net/tcp`, `/proc/net/tcp6` and `/proc/<agy pid>/fd`). This
-   check prevents the two-writer case.
+   process (`/proc/net/tcp`, `/proc/net/tcp6` and `/proc/<agy pid>/fd`; on
+   macOS, `lsof`). This check prevents the two-writer case.
 2. `agentapi get-conversation-metadata <registered id>` with the route
    succeeds: exit status 0 and JSON with no `error`. (A bad token gives exit
    status 0 and an `error`.) This check proves the token.
@@ -239,7 +239,8 @@ debounce of the Claude Code relay. Only the last step changes: where the
 Claude Code relay sends a channel notification, the agy relay sends or holds.
 
 - **With a route:** the relay calls `agentapi send-message <session> <text>`
-  through the agy executable of its own process (`/proc/<agy pid>/exe`).
+  through the agy executable of its own process (`/proc/<agy pid>/exe`; on
+  macOS, the path that libproc gives).
   Before each send it checks that its agy process still holds the presence
   lock of the session. If the lock check fails, it holds the items for a
   claim. A debounced burst is one send.
@@ -447,6 +448,51 @@ The plugin does this:
   `mcp__plugin_subspace_subspace` in Claude Code and the approval mode in
   Codex.
 
+### macOS
+
+macOS has no `/proc`. `agy_state` uses `/proc` if it exists, and else these
+sources. The design is the same; only the source of each fact changes.
+
+| Fact                      | Linux                                    | macOS                                                               |
+| ------------------------- | ---------------------------------------- | ------------------------------------------------------------------- |
+| The agy process           | `/proc/<pid>/status`, `exe`, `comm`      | `ps -A -o pid= -o ppid= -o comm=`: the name of the command is `agy` |
+| Its age (for the hook)    | `/proc/<pid>/stat`, `/proc/uptime`       | `ps -o etime= -p <pid>`                                             |
+| Its executable (agentapi) | `/proc/<pid>/exe`                        | `proc_pidpath` from libproc (ctypes)                                |
+| Its listening ports       | `/proc/<pid>/fd`, `/proc/<pid>/net/tcp*` | `lsof -a -p <pid> -iTCP -sTCP:LISTEN -F n`                          |
+| Its presence lock         | `/proc/locks`, by inode                  | open files from `lsof -p <pid> -F i`, and `fcntl(F_GETLK)`          |
+
+**The presence lock.** macOS cannot tell which process holds an flock:
+`F_GETLK` sees an flock, but gives -1 as its owner. So a presence file counts
+for the agy process if both are true:
+
+1. The agy process has the file open (`lsof`, matched by inode).
+2. `F_GETLK` finds a lock on the file whose owner is -1 or the agy process.
+   `F_GETLK` only asks, so it cannot stop agy from taking the lock.
+
+A second agy process can open a conversation that another process has open.
+agy 1.5.30 on Linux then shows "Conversation already open", does not take the
+lock, and keeps no presence file open, also after the first process exits. So
+the second relay finds no lock, as on Linux. The check is weaker than on Linux
+only if a later agy keeps a presence file open with no lock while another
+process holds the lock. Then both relays could send into the conversation.
+
+**Fail closed.** If `ps`, `lsof` or libproc fails, the relay finds no agy
+process, no lock or no port. It then takes no route and sends nothing: items
+wait for a claim. The `PreInvocation` hook waits long (10 s) for the relay
+socket only while it knows that agy started less than 30 s ago. If the age is
+not known, it connects only to a socket that exists, with the short wait.
+
+**Cost.** Each lock check runs `lsof` (every 5 s, at each claim and before
+each send), and each model call runs one `ps` in the hook. These run in a
+subprocess with a 5 s timeout.
+
+**Not tested on a Mac.** The macOS code was written and unit-tested on Linux,
+with fake `ps` and `lsof` output and a fake `fcntl`. The `lsof` parsing was
+also checked against a real `lsof` on Linux. Not verified: the name of the agy
+command in `ps` on macOS, the presence lock and its flock on macOS, the
+`F_GETLK` result for an flock on macOS, `proc_pidpath`, and the Unix socket
+from agy's terminal sandbox on macOS.
+
 ## Fallbacks
 
 The design depends on agy behavior that has no documentation. If a part does
@@ -533,7 +579,9 @@ in a private tmux server, in auto mode with Gemini 4 Neon (11 model turns).
 ## Tests
 
 - Unit: find the agy process and the presence lock owner from fixture `/proc`
-  files; port ownership from fixture `/proc/net/tcp` and `fd` lists.
+  files; port ownership from fixture `/proc/net/tcp` and `fd` lists. For
+  macOS, the same from fake `ps` and `lsof` output, and a fake `fcntl` with
+  the macOS `struct flock` layout.
 - Unit: the route checks refuse a port of another process and a bad token.
 - Unit: claim, `done` and ack; a claim with no `done` keeps the items; a claim
   for another conversation gets nothing.

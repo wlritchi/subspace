@@ -4,12 +4,16 @@ lookups of agy_state, the relay's agy delivery (route, send, claim), the agy
 hooks, and the connect script. The design is
 docs/specs/2026-12-10-agy-plugin.md."""
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
 import shutil
 import socket
+import struct
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -179,6 +183,211 @@ def test_process_age(tmp_path):
     _proc_entry(tmp_path, AGY_PID, 1, "/usr/bin/agy", "agy", start_ticks=0)
     (tmp_path / "uptime").write_text("123.5 456.0\n")
     assert agy_state.process_age(AGY_PID, tmp_path) == pytest.approx(123.5)
+
+
+# --------------------------------------------------------------------------- #
+# agy_state with no /proc (macOS): fake ps and lsof output
+# --------------------------------------------------------------------------- #
+
+
+class _FakeRun:
+    """A command runner that answers by the command name, and records each
+    command."""
+
+    def __init__(self, outputs: dict[str, str | None]) -> None:
+        self.outputs = outputs
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str]) -> str | None:
+        self.calls.append(args)
+        return self.outputs.get(args[0])
+
+
+_fake_run = _FakeRun
+
+
+def test_find_agy_pid_with_ps(tmp_path):
+    run = _fake_run(
+        {
+            "ps": (
+                "    1     0 /sbin/launchd\n"
+                f" {AGY_PID}   900 /Users/me/.local/bin/agy\n"
+                f" 4200  {AGY_PID} /opt/homebrew/bin/uv\n"
+                " 4300  4200 /Library/Frameworks/Python 3.framework/python3\n"
+                "  900     1 -zsh\n"
+            )
+        }
+    )
+    assert agy_state.find_agy_pid(4300, tmp_path / "no-proc", run) == AGY_PID
+    assert run.calls == [
+        ["ps", "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "comm="]
+    ]
+
+
+def test_find_agy_pid_with_ps_without_agy_or_ps(tmp_path):
+    table = " 4200     1 /usr/local/bin/claude\n 4300  4200 python3\n"
+    no_proc = tmp_path / "no-proc"
+    assert agy_state.find_agy_pid(4300, no_proc, _fake_run({"ps": table})) is None
+    assert agy_state.find_agy_pid(4300, no_proc, _fake_run({"ps": None})) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"),
+    [
+        ("   00:07\n", 7.0),
+        ("12:34", 754.0),
+        ("01:00:05", 3605.0),
+        ("2-03:04:05", 2 * 86400 + 3 * 3600 + 4 * 60 + 5.0),
+        ("", None),
+        ("x:10", None),
+        ("1:2:3:4", None),
+    ],
+)
+def test_process_age_with_ps(tmp_path, text, seconds):
+    run = _fake_run({"ps": text})
+    assert agy_state.process_age(AGY_PID, tmp_path / "no-proc", run) == seconds
+    assert run.calls == [["ps", "-o", "etime=", "-p", str(AGY_PID)]]
+
+
+def test_process_age_with_ps_that_fails(tmp_path):
+    run = _fake_run({"ps": None})
+    assert agy_state.process_age(AGY_PID, tmp_path / "no-proc", run) is None
+
+
+def test_listening_ports_with_lsof(tmp_path):
+    run = _fake_run(
+        {
+            "lsof": (
+                f"p{AGY_PID}\nf13\nn127.0.0.1:39107\nf15\nn[::1]:36483\n"
+                "f16\nn*:41000\nf17\nnlocalhost:http\n"
+            )
+        }
+    )
+    assert agy_state.listening_ports(AGY_PID, tmp_path / "no-proc", run) == {
+        39107,
+        36483,
+        41000,
+    }
+    [args] = run.calls
+    assert args[0] == "lsof"
+    assert {"-a", "-iTCP", "-sTCP:LISTEN", str(AGY_PID)} <= set(args)
+
+
+def test_listening_ports_with_lsof_that_fails(tmp_path):
+    run = _fake_run({"lsof": None})
+    assert agy_state.listening_ports(AGY_PID, tmp_path / "no-proc", run) == set()
+
+
+def _lsof_files(*inodes: int) -> str:
+    lines = [f"p{AGY_PID}"]
+    for fd, inode in enumerate(inodes, start=3):
+        lines += [f"f{fd}", f"i{inode}"]
+    return "\n".join(lines) + "\n"
+
+
+def test_locked_conversation_with_lsof_and_a_lock(tmp_path):
+    presence, inodes = _presence(tmp_path, "unlocked", CONV, "foreign", "closed")
+    owners = {"unlocked": None, CONV: -1, "foreign": 999, "closed": -1}
+    run = _fake_run(
+        {"lsof": _lsof_files(inodes["unlocked"], inodes[CONV], inodes["foreign"])}
+    )
+    probed: list[str] = []
+
+    def probe(path: Path) -> int | None:
+        probed.append(path.stem)
+        return owners[path.stem]
+
+    no_proc = tmp_path / "no-proc"
+    # Open with a lock of unknown owner: CONV. Open with no lock, or with a
+    # lock of another process: no. A lock that the process has not open: no.
+    assert agy_state.locked_conversations(AGY_PID, presence, no_proc, run, probe) == [
+        CONV
+    ]
+    assert "closed" not in probed
+    assert agy_state.locked_conversation(AGY_PID, presence, no_proc, run, probe) == CONV
+    # A POSIX lock of the process itself also counts.
+    owners["unlocked"] = AGY_PID
+    assert agy_state.locked_conversation(AGY_PID, presence, no_proc, run, probe) is None
+
+
+def test_locked_conversation_with_lsof_that_fails(tmp_path):
+    presence, _ = _presence(tmp_path, CONV)
+    run = _fake_run({"lsof": None})
+    assert (
+        agy_state.locked_conversation(
+            AGY_PID, presence, tmp_path / "no-proc", run, lambda path: -1
+        )
+        is None
+    )
+
+
+def test_executable(tmp_path):
+    assert agy_state.executable(AGY_PID, tmp_path) == str(tmp_path / "4100" / "exe")
+    if sys.platform != "darwin":
+        assert agy_state.executable(AGY_PID, tmp_path / "no-proc") is None
+
+
+def _hold_lock(path: Path, kind: str) -> subprocess.Popen:
+    """A child process that holds a lock of `kind` (posix or flock) on
+    `path` until its stdin closes."""
+    call = (
+        "fcntl.lockf(f, fcntl.LOCK_EX)"
+        if kind == "posix"
+        else "fcntl.flock(f, fcntl.LOCK_EX)"
+    )
+    script = (
+        f"import fcntl, sys\nf = open({str(path)!r}, 'r+')\n{call}\n"
+        "print('locked', flush=True)\nsys.stdin.read()"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert child.stdout is not None
+    assert child.stdout.readline().strip() == "locked"
+    return child
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux F_GETLK semantics")
+def test_lock_holder_on_linux(tmp_path):
+    path = tmp_path / "x.lock"
+    path.touch()
+    assert agy_state.lock_holder(path) is None
+    child = _hold_lock(path, "posix")
+    try:
+        assert agy_state.lock_holder(path) == child.pid
+    finally:
+        child.communicate("")
+    # Linux F_GETLK does not see an flock; macOS does.
+    child = _hold_lock(path, "flock")
+    try:
+        assert agy_state.lock_holder(path) is None
+    finally:
+        child.communicate("")
+    assert agy_state.lock_holder(tmp_path / "missing.lock") is None
+    assert agy_state.lock_holder(path, platform="plan9") is None
+
+
+def test_lock_holder_uses_the_darwin_struct_layout(monkeypatch, tmp_path):
+    path = tmp_path / "x.lock"
+    path.touch()
+    layout = "@qqihh"  # l_start, l_len, l_pid, l_type, l_whence
+    requests: list[tuple] = []
+    reply = {"type": fcntl.F_WRLCK}
+
+    def fake_fcntl(fd: int, command: int, arg: bytes) -> bytes:
+        assert command == fcntl.F_GETLK
+        assert len(arg) == 24  # sizeof(struct flock) on macOS
+        requests.append(struct.unpack(layout, arg))
+        return struct.pack(layout, 0, 0, -1, reply["type"], os.SEEK_SET)
+
+    monkeypatch.setattr(agy_state.fcntl, "fcntl", fake_fcntl)
+    assert agy_state.lock_holder(path, platform="darwin") == -1
+    assert requests == [(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)]
+    reply["type"] = fcntl.F_UNLCK
+    assert agy_state.lock_holder(path, platform="darwin") is None
 
 
 def test_is_private_dir(tmp_path):
@@ -982,6 +1191,37 @@ def test_pre_invocation_hook_does_not_wait_for_a_relay_that_never_came(
     pre_invocation.main()
     assert called == []
     assert capsys.readouterr().out.strip() == "{}"
+
+
+def test_pre_invocation_hook_with_an_unknown_agy_age_does_not_wait_long(
+    monkeypatch, capsys, tmp_path
+):
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
+    monkeypatch.setattr(pre_invocation.agy_state, "process_age", lambda pid: None)
+    monkeypatch.setattr("sys.stdin", _stdin({"conversationId": CONV}))
+    waits: list[float] = []
+
+    async def fake_claim(socket_path, conversation_id, plugin_root, wait, number):
+        waits.append(wait)
+        return False
+
+    monkeypatch.setattr(pre_invocation, "claim", fake_claim)
+    pre_invocation.main()
+    assert waits == []  # no socket: no wait
+    assert capsys.readouterr().out.strip() == "{}"
+    agy_state.relay_socket(tmp_path, os.getppid()).touch()
+    monkeypatch.setattr("sys.stdin", _stdin({"conversationId": CONV}))
+    pre_invocation.main()
+    assert waits == [pre_invocation.CONNECT_SECONDS]
+
+
+def test_agentapi_with_no_known_executable_fails(relay, monkeypatch):
+    monkeypatch.setattr(relay.agy_state, "executable", lambda pid: None)
+    reply = anyio.run(
+        relay._run_agentapi, AGY_PID, ["send-message", CONV, "hi"], ("a", "t"), 1.0
+    )
+    assert reply is None
 
 
 def test_stop_hook_tells_the_relay(relay, monkeypatch, data_dir, capsys):

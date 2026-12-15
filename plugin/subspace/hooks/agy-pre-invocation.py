@@ -151,8 +151,10 @@ def main() -> None:
         and agy_state.make_private_dir(Path(data_dir))
     ):
         socket_path = agy_state.relay_socket(Path(data_dir), agy_pid)
+        # An unknown age is not a start: else each model call could wait for a
+        # socket that never comes.
         age = agy_state.process_age(agy_pid)
-        starting = age is None or age < RELAY_START_SECONDS
+        starting = age is not None and age < RELAY_START_SECONDS
         if socket_path.exists() or starting:
             plugin_root = Path(os.environ.get("PLUGIN_ROOT") or PLUGIN_ROOT)
             wait = STARTING_CONNECT_SECONDS if starting else CONNECT_SECONDS

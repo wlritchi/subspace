@@ -2019,6 +2019,10 @@ async def _run_agentapi(
     failed or the reply has an error. The token goes only into the child's
     environment, never into a log."""
     address, token = route
+    executable = agy_state.executable(agy_pid)
+    if executable is None:
+        _log(f"agentapi {args[0]} failed: the agy executable is not known")
+        return None
     env = {
         **os.environ,
         "ANTIGRAVITY_LS_ADDRESS": address,
@@ -2027,7 +2031,7 @@ async def _run_agentapi(
     try:
         with anyio.fail_after(timeout):
             result = await anyio.run_process(
-                [f"/proc/{agy_pid}/exe", "agentapi", *args], env=env, check=False
+                [executable, "agentapi", *args], env=env, check=False
             )
     except (OSError, TimeoutError) as exc:
         _log(f"agentapi {args[0]} failed: {type(exc).__name__}")
