@@ -396,21 +396,18 @@ Gemini 4 Neon, 2026-12-15):
   no subspace tools and no `call_mcp_tool`. A hook that waited for the
   `tools/list` before the first model call did not change that. The relay
   cannot start in 80 ms, so the fix is in agy; until then the plugin works
-  around it. When a later call gets the tools is not regular: in one test the
-  second model call of the first turn had them. A turn that a send starts in
-  the idle conversation (`agentapi send-message`, or a subagent's message) had
-  them each time. A turn that a `schedule` timer started had them in three
-  tests in a private tmux server, but not in two sessions that
-  `hyperspace launch` started (1 s and 2 s timers): there the agent never got
-  the tools until a DM came.
+  around it. When a later call gets the tools is not regular. A turn that a
+  send starts in the idle conversation (`agentapi send-message`, or a
+  subagent's message) had them each time. A turn that a `schedule` timer
+  started sometimes did not: in two sessions that `hyperspace launch` started,
+  the agent got the tools only when a DM came.
 - **Lazy tools.** agy gives the model an MCP tool directly only if the server
   sets `_meta["antigravity/alwaysLoad"]: true` on it in `tools/list` (it then
   shows as `mcp_subspace_subspace_<tool>`). Each other tool is only a name in
   the `<mcp_servers>` section of the system prompt, with a schema file in
   `~/.gemini/antigravity-cli/mcp/subspace_subspace/`, and the model calls it
-  through `call_mcp_tool`. Gemini 4 Neon missed these tools in three sessions:
-  it looked for `register_agent` in its tool list, said that the server had
-  no tools, and tried a subagent.
+  through `call_mcp_tool`. Gemini 4 Neon often missed them: it looked for
+  `register_agent` in its tool list and said that the server had no tools.
 - **Approval.** agy asks before each MCP tool call that no
   `permissions.allow` rule covers. A session in tmux that nobody watches waits
   at the prompt with no limit (a subagent's prompt times out after 60 s).

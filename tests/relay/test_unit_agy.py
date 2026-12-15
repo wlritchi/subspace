@@ -568,17 +568,17 @@ def test_turn_start_before_the_tools_list_asks_for_a_new_turn(
 
     async def scenario():
         later_call = await _claim(path, CONV, done=True, invocation_num=1)
-        assert later_call["ask_new_turn"] is False  # not a turn start
+        assert later_call["ask_new_turn"] is False
         first = await _claim(path, CONV, done=True, invocation_num=0)
         assert first["ask_new_turn"] is True
         again = await _claim(path, CONV, done=True, invocation_num=0)
-        assert again["ask_new_turn"] is False  # once
+        assert again["ask_new_turn"] is False
 
     _serve(client, scenario)
 
 
 def test_tools_listed_just_before_the_turn_still_ask(relay, monkeypatch, data_dir):
-    # agy lists the tools some 0.3 s after it fixed the first turn's tool list.
+    # agy lists the tools shortly after it fixed the tool list of the first turn.
     client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
     client.note_tools_listed()
     path = agy_state.relay_socket(data_dir, AGY_PID)
@@ -610,7 +610,7 @@ def test_subagent_turn_does_not_ask_for_a_new_turn(relay, monkeypatch, data_dir)
         reply = await _claim(path, "subagent-conversation", done=True, invocation_num=0)
         assert reply["ask_new_turn"] is False
         main = await _claim(path, CONV, done=True, invocation_num=0)
-        assert main["ask_new_turn"] is True  # the subagent used nothing up
+        assert main["ask_new_turn"] is True
 
     _serve(client, scenario)
 
@@ -625,7 +625,7 @@ def test_the_first_tools_list_is_noted(relay, monkeypatch):
     first = client._tools_listed_at
     assert first is not None
     anyio.run(handler, request)
-    assert client._tools_listed_at == first  # the first list counts
+    assert client._tools_listed_at == first
 
 
 def test_agy_gets_the_core_tools_directly(relay):
@@ -669,9 +669,7 @@ def test_stop_of_a_turn_with_no_tools_starts_a_new_turn(relay, monkeypatch, data
         await anyio.sleep(0.3)
 
     _serve(client, scenario)
-    assert _wake_sends(agentapi) == [
-        ["send-message", CONV, relay.AGY_TOOLS_WAKE_TEXT]
-    ]  # once
+    assert _wake_sends(agentapi) == [["send-message", CONV, relay.AGY_TOOLS_WAKE_TEXT]]
 
 
 def test_no_wake_while_a_turn_runs(relay, monkeypatch, data_dir):
@@ -736,7 +734,9 @@ def test_a_tool_call_of_the_main_conversation_cancels_the_wake(relay, monkeypatc
     client, _, _, _ = _agy_client(relay, monkeypatch)
     assert client._should_ask_new_turn(0)
     anyio.run(client.note_tool_call, CONV, "subagent-conversation")
-    assert client._tools_wake_pending is True  # a subagent proves nothing
+    # A subagent's tool call does not show that the main conversation has
+    # the tools.
+    assert client._tools_wake_pending is True
     anyio.run(client.note_tool_call, CONV, CONV)
     assert client._tools_wake_pending is False
 

@@ -1940,8 +1940,8 @@ AGY_SEND_MAX_CHARS = 60_000
 # first model call. Later claims do not wait.
 AGY_FIRST_CLAIM_SECONDS = 5.0
 # agy gives the model an MCP tool directly only if the server sets this _meta
-# key on it. It loads the other tools lazily: the model sees only their names
-# and calls them through agy's call_mcp_tool tool, and models often miss them.
+# key on it. agy loads the other tools lazily: the model sees only their names
+# and must call them through agy's call_mcp_tool tool.
 AGY_ALWAYS_LOAD_META = "antigravity/alwaysLoad"
 # The tools that an agent needs to talk. The others stay lazy, to keep the
 # prompt small.
@@ -1962,9 +1962,10 @@ AGY_EAGER_TOOLS = (
 # model call comes this soon after the first tools/list can have started before
 # it, and then has no subspace tools.
 AGY_TOOLS_TURN_SECONDS = 10.0
-# A timer that fires while the turn ends does not always get a new tool list,
-# but a send into the idle conversation does. So after the Stop of such a turn,
-# the relay waits this long and then sends AGY_TOOLS_WAKE_TEXT.
+# After the Stop of a turn with no subspace tools, wait this long, then send
+# AGY_TOOLS_WAKE_TEXT. A turn that a send starts in the idle conversation gets
+# a new tool list; a timer turn may not. The wait lets a turn that already
+# started go first.
 AGY_TOOLS_WAKE_SECONDS = 2.0
 AGY_TOOLS_WAKE_TEXT = (
     "subspace: the subspace tools (for example register_agent and dm) are in your "
@@ -2080,8 +2081,8 @@ class AgyClient(DaemonClient):
         self._register_lock = anyio.Lock()
         # The ids of the items that a send has now.
         self._sending: set[str] = set()
-        # When agy first listed the tools (monotonic), and whether a claim has
-        # told the model that its turn has no subspace tools.
+        # Time of the first tools/list (monotonic). _new_turn_asked is True
+        # after a claim told the model that its turn can lack the tools.
         self._tools_listed_at: float | None = None
         self._new_turn_asked = False
         # True while a turn with no subspace tools waits for the send that
