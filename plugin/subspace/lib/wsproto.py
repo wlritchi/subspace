@@ -71,6 +71,9 @@ MESSAGE_STATUS = "message_status"  # {req_id, session_id, target}
 # The reply comes after the pending items of the registered session were sent
 # (or after a short wait), so a client knows that it has seen everything pending.
 WHOAMI = "whoami"  # {req_id}
+# Claude Code moved the conversation of from_session_id to session_id. Servers
+# before this verb reply ERROR "unknown message type: move_session".
+MOVE_SESSION = "move_session"  # {req_id, session_id, from_session_id}
 
 # server -> relay
 # NOTIFY meta optionally carries message-gating fields when kind=="message":
@@ -108,4 +111,5 @@ SUBSCRIPTION_LIST = (
 # the reaction's own id; ERROR reports not-a-member / unknown message / invalid reaction).
 MESSAGE_STATUS_RESULT = "message_status_result"  # {req_id, delivered: [name...], pending: [name...], reactions: [{by, reaction}]}
 WHOAMI_RESULT = "whoami_result"  # {req_id, session_id}
+SESSION_MOVED = "session_moved"  # {req_id, topics, pr_subscriptions, callbacks, handle}
 ERROR = "error"  # {req_id, error}

@@ -44,6 +44,7 @@ Run directly: ./subspace-relay.py
 # dependencies = ["mcp", "anyio", "websockets"]
 # ///
 
+import functools
 import json
 import math
 import os
@@ -80,6 +81,7 @@ import agy_state
 import channel_detect
 import connection
 import messaging
+import session_move
 import session_state
 import wsproto
 
@@ -96,6 +98,13 @@ CHANNEL_LATE_DETECT_POLL_SECONDS = 5.0
 # of a resumed session.
 PROCESS_STARTED_AT = time.time()
 SESSION_POLL_SECONDS = 5.0
+# A move by /background or the agents view starts this process (a spare that
+# Claude Code claims) at the time of the move. So the relay looks for a move
+# only for this long after it registers a session id.
+MOVE_WATCH_SECONDS = 120.0
+MOVE_POLL_SECONDS = 2.0
+# Read transcripts changed this long before the watch started, or later.
+MOVE_MTIME_SLACK_SECONDS = 300.0
 # Settle time before connecting, so a recovered (past-due) event isn't pushed
 # into the channel before the client has finished the MCP/channel handshake.
 STARTUP_GRACE_SECONDS = 3.0
@@ -378,6 +387,19 @@ class DaemonClient:
         self._mod_outbox: list[dict] = []
         self._mod_batches = 0
         self._mod_event = anyio.Event()
+        # Sessions of this process that Claude Code moved to another process:
+        # old id -> new id. The relay does not register them again.
+        self._moved_away: dict[str, str] = {}
+        # Sessions that Claude Code moved here: new id -> old id, after the
+        # server replied to move_session.
+        self._moved_from: dict[str, str] = {}
+        # Session ids for which the move check ended.
+        self._move_done: set[str] = set()
+
+    def moved_from(self, session_id: str) -> str | None:
+        """The session that Claude Code moved to `session_id`, if the server
+        moved its state here."""
+        return self._moved_from.get(session_id)
 
     def attach_write_stream(self, write_stream) -> None:
         self._write_stream = write_stream
@@ -1129,6 +1151,9 @@ class DaemonClient:
 
     async def _dispatch_notify(self, notification_id, content: str, meta: dict) -> None:
         """Route one delivered item by kind and mode."""
+        if meta.get("kind") == "session_moved":
+            self._note_moved_away(meta)
+            return
         if notification_id and self._is_claimed(notification_id):
             return  # a replay after a reconnect: the hook has it, the ack follows
         if meta.get("kind") == "message":  # Phase B: gated agent message
@@ -1137,6 +1162,83 @@ class DaemonClient:
             await self._enqueue_push(notification_id, content, meta)
         elif notification_id:  # detecting or pull: hold without acking
             self._buffer[notification_id] = {"content": content, "meta": meta}
+
+    def _note_moved_away(self, meta: dict) -> None:
+        """The server moved this session's state to another session, because
+        Claude Code moved the conversation there (the agents-view host keeps
+        this process). The server detached the connection; the items that this
+        relay holds belong to the new session now."""
+        session_id = self._registered_session
+        new = meta.get("session")
+        if not session_id or not isinstance(new, str):
+            return
+        if session_id not in self._moved_away:
+            _log(f"session {session_id} moved to {new}; this relay stops using it")
+        self._moved_away[session_id] = new
+        self._discard_session_buffers()
+
+    async def watch_moves(self) -> None:
+        """After a session id is registered, look for a move of another session
+        to it, and ask the server to move that session's state here."""
+        watched: str | None = None
+        deadline = 0.0
+        since = 0.0
+        while True:
+            await anyio.sleep(MOVE_POLL_SECONDS)
+            session_id = self._registered_session
+            if not session_id or session_id.startswith("@"):
+                continue
+            if session_id != watched:
+                watched = session_id
+                deadline = time.monotonic() + MOVE_WATCH_SECONDS
+                since = time.time() - MOVE_MTIME_SLACK_SECONDS
+            if (
+                session_id in self._move_done
+                or session_id in self._moved_away
+                or time.monotonic() > deadline
+                or not self.connected
+            ):
+                continue
+            old = await anyio.to_thread.run_sync(
+                functools.partial(
+                    session_move.moved_from, session_id, cwd=os.getcwd(), since=since
+                )
+            )
+            if old is not None and await self.move_session(session_id, old):
+                self._move_done.add(session_id)
+
+    async def move_session(self, session_id: str, old: str) -> bool:
+        """Ask the server to move session `old` to `session_id`. Returns False
+        if the request should be sent again later."""
+        try:
+            reply = await self.request(
+                {
+                    "type": wsproto.MOVE_SESSION,
+                    "session_id": session_id,
+                    "from_session_id": old,
+                }
+            )
+        except (ConnectionError, TimeoutError):
+            return False
+        if reply.get("type") == wsproto.SESSION_MOVED:
+            self._moved_from[session_id] = old
+            _log(
+                f"moved session {old} here ({session_id}): "
+                f"{reply.get('topics', 0)} channels and DMs, "
+                f"{reply.get('pr_subscriptions', 0)} PR subscriptions, "
+                f"{reply.get('callbacks', 0)} callbacks, "
+                f"handle {reply.get('handle') or '-'}"
+            )
+            return True
+        error = str(reply.get("error") or "")
+        if error.startswith("unknown message type"):
+            _log(
+                f"Claude Code moved session {old} here ({session_id}), but the "
+                "server is too old to move its messages and subscriptions"
+            )
+        else:
+            _log(f"could not move session {old} here ({session_id}): {error}")
+        return True
 
     async def apply_mode(self, detected: str) -> None:
         """Switch out of buffering once we know whether we're a channel.
@@ -1571,6 +1673,11 @@ class DaemonClient:
             self._discard_session_buffers()
             self._start_hold()
         self._registered_session = session_id
+        if session_id in self._moved_away:
+            # The conversation runs in another process now; a register of the
+            # old id would only get the server's notice again.
+            await ws.send(json.dumps({"type": wsproto.REGISTER, "session_id": None}))
+            return
         await ws.send(
             json.dumps(
                 {
@@ -2358,7 +2465,9 @@ def get_session_id() -> str:
             "No session ID available: neither the SessionStart hook's state file "
             f"nor {session_state.SESSION_ID_ENV_VAR} is set. Server: {server}."
         )
-    return f"session_id={session_id} (source: {source}); server: {server}; channel: {DAEMON.channel_label}"
+    moved = DAEMON.moved_from(session_id)
+    moved_text = f"; moved from session {moved}" if moved else ""
+    return f"session_id={session_id} (source: {source}){moved_text}; server: {server}; channel: {DAEMON.channel_label}"
 
 
 @mcp.tool()
@@ -3629,6 +3738,7 @@ async def _serve() -> None:
             else:
                 tg.start_soon(DAEMON.detect_and_apply)  # decide push vs catch_up
                 tg.start_soon(DAEMON.serve_mod)  # the hooks module's local socket
+                tg.start_soon(DAEMON.watch_moves)  # /background, agents view
             tg.start_soon(DAEMON.debounce_loop)  # coalesce push-mode bursts
             await server.run(read_stream, write_stream, init_options)
             tg.cancel_scope.cancel()  # transport closed: stop the server client
