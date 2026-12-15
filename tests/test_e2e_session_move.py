@@ -218,3 +218,31 @@ def test_move_respects_session_limits(port: int) -> None:
             await client.close()
 
     asyncio.run(scenario())
+
+
+def test_mention_of_the_old_id_counts_for_the_new_one(port: int) -> None:
+    async def scenario() -> None:
+        sender = await _session(port, "mv5-sender", "mv5-sender")
+        old = await _session(port, "mv5-old", "mv5-agent")
+        reply = await old.request({"type": proto.JOIN_CHANNEL, "channel": "mv5-chan"})
+        assert reply["type"] == proto.CHANNEL_JOINED, reply
+        await old.close()
+        reply = await sender.request(
+            {
+                "type": proto.POST,
+                "channel": "mv5-chan",
+                "body": "for the agent",
+                "mentions": ["mv5-agent"],
+            }
+        )
+        assert reply["type"] == proto.POSTED, reply
+        new = await _session(port, "mv5-new")
+        reply = await _move(new, "mv5-new", "mv5-old")
+        assert reply["type"] == proto.SESSION_MOVED, reply
+        frame = await new.notify_of_kind("message")
+        assert "for the agent" in frame["content"]
+        assert frame["meta"]["level"] == "direct"
+        await sender.close()
+        await new.close()
+
+    asyncio.run(scenario())

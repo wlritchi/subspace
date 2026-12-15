@@ -1676,6 +1676,13 @@ async def _handle_list_agents(websocket, conn: Connection, msg: dict) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def _mentions(message: message_topic.Message, key: str) -> bool:
+    """True if the message mentions session ``key``. A mention keeps the key
+    that it had when the message was posted, so a mention of a session that
+    moved to ``key`` counts too."""
+    return any(m == key or SESSIONS.follow_moves(m) == key for m in message.mentions)
+
+
 def _webhook_for(key: str) -> tuple[accounts.Account, accounts.Webhook] | None:
     """The account and webhook of the session: the entry for its handle, else
     the account's webhook. None if there is neither."""
@@ -1728,7 +1735,7 @@ def _wake_items(key: str, after: int) -> list[tuple[int, dict]]:
                 continue
             level = messaging.compute_level(
                 severity=message.severity,
-                addressed=topic.kind == "dm" or key in message.mentions,
+                addressed=topic.kind == "dm" or _mentions(message, key),
                 intent=message.intent,
             )
             if not messaging.should_surface(level, threshold):
@@ -2235,7 +2242,7 @@ async def _deliver_messages(conn: Connection, key: str) -> bool:
         for message in topic.messages:
             if message.id in acked or message.id in conn.inflight:
                 continue
-            addressed = is_dm or key in message.mentions
+            addressed = is_dm or _mentions(message, key)
             level = messaging.compute_level(
                 severity=message.severity,
                 addressed=addressed,

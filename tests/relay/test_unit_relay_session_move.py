@@ -1,6 +1,6 @@
 # vim: filetype=python
 """Unit tests for session moves in the relay: finding the move that Claude Code
-recorded, the move_session request, and the old process that steps aside."""
+recorded, the move_session request, and the old process that stops using the old id."""
 
 import importlib.util
 import json
@@ -164,7 +164,7 @@ def test_move_session_reply(relay: ModuleType) -> None:
 def test_move_session_with_an_old_server(relay: ModuleType) -> None:
     reply = {"type": wsproto.ERROR, "error": "unknown message type: move_session"}
     client, _ = _client(relay, reply)
-    # The check ends: the server will not learn the verb.
+    # The check ends: the server does not support move_session, so a retry cannot succeed.
     assert anyio.run(client.move_session, NEW, OLD) is True
     assert client.moved_from(NEW) is None
 

@@ -413,8 +413,9 @@ class SessionRegistry:
         target.moved_to = ""
         source.moved_to = new
         source.last_seen = now
-        self.persist(source)
+        # The target first, so that a stop between the writes keeps the handle.
         self.persist(target)
+        self.persist(source)
         for record in self._by_key.values():
             if record.moved_to == old:
                 record.moved_to = new
