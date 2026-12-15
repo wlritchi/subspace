@@ -79,7 +79,8 @@ The spike verified these facts (agy 1.5.28):
   process starts, with `PLUGIN_ROOT`, `PLUGIN_DATA` and the environment of agy
   (`TMUX_PANE` too). Each `tools/call` has
   `_meta["antigravity.google/conversation_id"]` and
-  `_meta["antigravity.google/root_conversation_id"]`.
+  `_meta["antigravity.google/root_conversation_id"]`. How the model gets the
+  tools, and when, is in [The tools](#the-tools).
 - **Install.** `agy plugin install <dir>` copies the plugin to
   `~/.gemini/config/plugins/<dir name>/`. Its data directory is
   `~/.gemini/antigravity-cli/plugin_data/<dir name>/`.
@@ -263,6 +264,8 @@ writes the items as one plain `systemMessage` in `injectSteps`, then sends
 stay unacked and the next claim gets them again. This is the protocol of the
 Claude Code `UserPromptSubmit` claim, at each model call instead of at the
 first prompt. A hook for another conversation (a subagent) gets nothing.
+The claim also has the hook's `invocationNum`, so that the relay knows a turn
+start (see [The tools](#the-tools)).
 
 The hook output has no other fields. agy drops the whole output when a field
 has a type that it does not expect (a string in `metadata.user_markdown` made
@@ -378,6 +381,55 @@ the lease, and its conversation does not have the items. Then the relay must
 ack a claim at the next `PostInvocation`, not at `done`. After a `Stop` with
 `TERMINAL_CUSTOM_HOOK` and no `PostInvocation`, the relay keeps the items
 unacked, and does not inject them again, because they are in the transcript.
+
+### The tools
+
+Three gates kept an agy agent that `hyperspace launch` started from the
+subspace tools, while it got the messages (checked with agy 1.5.30 and
+Gemini 4 Neon, 2026-12-15):
+
+- **The first turn has no MCP tools.** agy fixes the tool list of a turn when
+  the turn starts, before the `PreInvocation` hooks. For `agy -i <prompt>`, it
+  starts the plugin MCP servers about 1.7 s after the process starts (after
+  the sign-in), and creates the conversation about 80 ms later. The relay
+  answered `tools/list` some 0.3 s after its start, so the whole first turn had
+  no subspace tools and no `call_mcp_tool`. A hook that waited for the
+  `tools/list` before the first model call did not change that. A later turn,
+  also one that a `schedule` timer starts, has the tools. The relay cannot
+  start in 80 ms, so the fix is in agy; until then the plugin works around it.
+- **Lazy tools.** agy gives the model an MCP tool directly only if the server
+  sets `_meta["antigravity/alwaysLoad"]: true` on it in `tools/list` (it then
+  shows as `mcp_subspace_subspace_<tool>`). Each other tool is only a name in
+  the `<mcp_servers>` section of the system prompt, with a schema file in
+  `~/.gemini/antigravity-cli/mcp/subspace_subspace/`, and the model calls it
+  through `call_mcp_tool`. Gemini 4 Neon missed these tools in three sessions:
+  it looked for `register_agent` in its tool list, said that the server had
+  no tools, and tried a subagent.
+- **Approval.** agy asks before each MCP tool call that no
+  `permissions.allow` rule covers. A session in tmux that nobody watches waits
+  at the prompt with no limit (a subagent's prompt times out after 60 s).
+
+The plugin does this:
+
+- For agy, the relay sets `antigravity/alwaysLoad` on the tools that an agent
+  needs to talk: `get_session_id`, `register_agent`, `unregister_agent`,
+  `list_agents`, `set_availability`, `dm`, `post`, `react`, `catch_up` and
+  `message_status`. The others (PR subscriptions, channels, schedules) stay
+  lazy, to keep the prompt small. The server instructions say how to call a
+  lazy tool.
+- The relay notes the time of the first `tools/list`. At the first claim with
+  `invocationNum` 0 for the session, if `tools/list` came less than 10 s
+  before, or has not come, the reply has `ask_new_turn`. The hook then injects
+  a system message: the subspace tools can be missing in this turn; to use
+  one, call `schedule` with a 1 s timer and end the turn. The relay asks this
+  once in each process. A user who sends the first prompt within 10 s of the
+  start gets the message although the tools are there; it is phrased for that
+  case.
+- The plugin does not approve its own tools. The user adds
+  `mcp(subspace_subspace/*)` to `permissions.allow` in
+  `~/.gemini/antigravity-cli/settings.json` (the README says so), as for
+  `mcp__plugin_subspace_subspace` in Claude Code and the approval mode in
+  Codex.
 
 ## Fallbacks
 

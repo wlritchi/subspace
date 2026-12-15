@@ -11,6 +11,7 @@ import os
 import shutil
 import socket
 import tempfile
+import time
 from pathlib import Path
 
 import anyio
@@ -433,9 +434,15 @@ def data_dir():
     shutil.rmtree(directory, ignore_errors=True)
 
 
-async def _claim(path: Path, conversation_id: str, *, done: bool) -> dict:
+async def _claim(
+    path: Path, conversation_id: str, *, done: bool, invocation_num: int | None = None
+) -> dict:
     async with await anyio.connect_unix(str(path)) as stream:
-        request = {"type": "claim", "conversation_id": conversation_id}
+        request = {
+            "type": "claim",
+            "conversation_id": conversation_id,
+            "invocation_num": invocation_num,
+        }
         await stream.send(json.dumps(request).encode() + b"\n")
         lines = BufferedByteReceiveStream(stream)
         reply = json.loads(await lines.receive_until(b"\n", 1 << 20))
@@ -517,6 +524,7 @@ def test_claim_for_another_conversation_gets_nothing(relay, monkeypatch, data_di
             "count": 0,
             "content": "",
             "ask_connect": False,
+            "ask_new_turn": False,
         }
 
     _serve(client, scenario)
@@ -548,6 +556,91 @@ def test_first_claim_of_a_session_asks_the_server_first(relay, monkeypatch, data
 
     _serve(client, scenario)
     assert client._ws.sent == [{"type": wsproto.WHOAMI}]  # once per session
+
+
+def test_turn_start_before_the_tools_list_asks_for_a_new_turn(
+    relay, monkeypatch, data_dir
+):
+    # `agy -i`: the first turn starts before agy has listed the relay's tools.
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        later_call = await _claim(path, CONV, done=True, invocation_num=1)
+        assert later_call["ask_new_turn"] is False  # not a turn start
+        first = await _claim(path, CONV, done=True, invocation_num=0)
+        assert first["ask_new_turn"] is True
+        again = await _claim(path, CONV, done=True, invocation_num=0)
+        assert again["ask_new_turn"] is False  # once
+
+    _serve(client, scenario)
+
+
+def test_tools_listed_just_before_the_turn_still_ask(relay, monkeypatch, data_dir):
+    # agy lists the tools some 0.3 s after it fixed the first turn's tool list.
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client.note_tools_listed()
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        reply = await _claim(path, CONV, done=True, invocation_num=0)
+        assert reply["ask_new_turn"] is True
+
+    _serve(client, scenario)
+
+
+def test_turn_long_after_the_tools_list_does_not_ask(relay, monkeypatch, data_dir):
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._tools_listed_at = time.monotonic() - relay.AGY_TOOLS_TURN_SECONDS - 1
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        reply = await _claim(path, CONV, done=True, invocation_num=0)
+        assert reply["ask_new_turn"] is False
+
+    _serve(client, scenario)
+
+
+def test_subagent_turn_does_not_ask_for_a_new_turn(relay, monkeypatch, data_dir):
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        reply = await _claim(path, "subagent-conversation", done=True, invocation_num=0)
+        assert reply["ask_new_turn"] is False
+        main = await _claim(path, CONV, done=True, invocation_num=0)
+        assert main["ask_new_turn"] is True  # the subagent used nothing up
+
+    _serve(client, scenario)
+
+
+def test_the_first_tools_list_is_noted(relay, monkeypatch):
+    client, _, _, _ = _agy_client(relay, monkeypatch)
+    relay._note_agy_tool_lists(client)
+    handler = relay.mcp._mcp_server.request_handlers[relay.ListToolsRequest]
+    request = relay.ListToolsRequest(method="tools/list")
+
+    anyio.run(handler, request)
+    first = client._tools_listed_at
+    assert first is not None
+    anyio.run(handler, request)
+    assert client._tools_listed_at == first  # the first list counts
+
+
+def test_agy_gets_the_core_tools_directly(relay):
+    relay._mark_agy_eager_tools()
+    tools = {tool.name: tool for tool in anyio.run(relay.mcp.list_tools)}
+    assert set(relay.AGY_EAGER_TOOLS) <= set(tools)
+    for name, tool in tools.items():
+        meta = tool.model_dump(by_alias=True).get("_meta") or {}
+        always = meta.get(relay.AGY_ALWAYS_LOAD_META) is True
+        assert always == (name in relay.AGY_EAGER_TOOLS), name
+
+
+def test_other_harnesses_get_no_agy_meta(relay):
+    for tool in anyio.run(relay.mcp.list_tools):
+        meta = tool.model_dump(by_alias=True).get("_meta") or {}
+        assert relay.AGY_ALWAYS_LOAD_META not in meta
 
 
 def test_relay_refuses_a_data_dir_that_is_not_private(relay, monkeypatch, data_dir):
@@ -661,6 +754,16 @@ def test_pre_invocation_output_for_items_and_a_connect_request(tmp_path):
     )
 
 
+def test_pre_invocation_output_for_a_new_turn_request(tmp_path):
+    reply = {"type": "claimed", "count": 0, "ask_connect": True, "ask_new_turn": True}
+    steps = pre_invocation.build_output(reply, tmp_path)["injectSteps"]
+    assert "subspace-agy-connect" in steps[0]["systemMessage"]["systemMessage"]
+    assert steps[1] == {
+        "systemMessage": {"systemMessage": pre_invocation.NEW_TURN_REQUEST}
+    }
+    assert "`schedule`" in pre_invocation.NEW_TURN_REQUEST
+
+
 def test_pre_invocation_hook_claims_and_confirms(relay, monkeypatch, data_dir):
     client, acked, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
     client._route = ("localhost:39107", "tok")  # no connect request
@@ -679,6 +782,42 @@ def test_pre_invocation_hook_claims_and_confirms(relay, monkeypatch, data_dir):
     [output] = written
     [step] = output["injectSteps"]
     assert "check failed" in step["systemMessage"]["systemMessage"]
+
+
+def test_pre_invocation_hook_sends_the_invocation_number(relay, monkeypatch, data_dir):
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._route = ("localhost:39107", "tok")  # no connect request
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+    written: list[dict] = []
+    monkeypatch.setattr(pre_invocation, "_write", written.append)
+
+    async def scenario():
+        assert await pre_invocation.claim(path, CONV, data_dir, 1.0, 0)
+
+    _serve(client, scenario)
+    [output] = written
+    [step] = output["injectSteps"]
+    assert step["systemMessage"]["systemMessage"] == pre_invocation.NEW_TURN_REQUEST
+
+
+def test_pre_invocation_main_reads_the_invocation_number(monkeypatch, tmp_path):
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
+    monkeypatch.setattr(pre_invocation.agy_state, "process_age", lambda pid: 1.0)
+    monkeypatch.setattr(
+        "sys.stdin", _stdin({"conversationId": CONV, "invocationNum": 0})
+    )
+    calls: list[tuple] = []
+
+    async def fake_claim(*args):
+        calls.append(args)
+        return True
+
+    monkeypatch.setattr(pre_invocation, "claim", fake_claim)
+    pre_invocation.main()
+    [args] = calls
+    assert args[1] == CONV
+    assert args[-1] == 0
 
 
 def test_pre_invocation_hook_does_not_wait_for_a_relay_that_never_came(

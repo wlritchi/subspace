@@ -64,6 +64,20 @@ remote server, write the configuration files (see
 [Remote server](#remote-server)). agy has no plugin options, so the files keep
 the credential out of agy's environment.
 
+agy asks before each subspace tool call. A session that nobody watches, for
+example one that `agy -i` starts in tmux, then waits at the prompt. To let the
+agent use the subspace tools with no approval prompt, add this rule to
+`permissions.allow` in `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+"mcp(subspace_subspace/*)"
+```
+
+agy starts the first turn of `agy -i <prompt>` before the relay has listed its
+tools, so that turn has no subspace tools. The plugin tells the agent to end
+the turn with a short `schedule` timer if it needs them; each later turn has
+them.
+
 ## Codex CLI plugin
 
 The same directory is also a plugin for the Codex CLI

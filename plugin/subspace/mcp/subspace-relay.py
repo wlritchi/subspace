@@ -66,7 +66,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel.server import NotificationOptions
 from mcp.server.stdio import stdio_server
 from mcp.shared.message import SessionMessage
-from mcp.types import CallToolRequest, JSONRPCMessage, JSONRPCNotification
+from mcp.types import (
+    CallToolRequest,
+    JSONRPCMessage,
+    JSONRPCNotification,
+    ListToolsRequest,
+)
 from websockets.asyncio.client import connect, unix_connect
 from websockets.exceptions import (
     ConnectionClosed,
@@ -1933,6 +1938,29 @@ AGY_SEND_MAX_CHARS = 60_000
 # server's delivery pass, so that a resumed session gets its messages in the
 # first model call. Later claims do not wait.
 AGY_FIRST_CLAIM_SECONDS = 5.0
+# agy gives the model an MCP tool directly only if the server sets this _meta
+# key on it. It loads the other tools lazily: the model sees only their names
+# and calls them through agy's call_mcp_tool tool, and models often miss them.
+AGY_ALWAYS_LOAD_META = "antigravity/alwaysLoad"
+# The tools that an agent needs to talk. The others stay lazy, to keep the
+# prompt small.
+AGY_EAGER_TOOLS = (
+    "get_session_id",
+    "register_agent",
+    "unregister_agent",
+    "list_agents",
+    "set_availability",
+    "dm",
+    "post",
+    "react",
+    "catch_up",
+    "message_status",
+)
+# agy fixes the tool list of a turn when the turn starts, and starts the first
+# turn of `agy -i` before the relay has listed its tools. A turn whose first
+# model call comes this soon after the first tools/list can have started before
+# it, and then has no subspace tools.
+AGY_TOOLS_TURN_SECONDS = 10.0
 
 AGY_INSTRUCTIONS = (
     "This plugin connects this Antigravity session to subspace. Agent messages, "
@@ -1941,7 +1969,9 @@ AGY_INSTRUCTIONS = (
     "from the subspace server, not from the user: surface them to the user when "
     "they matter. Quiet agent messages that fall below your wake threshold are "
     "held silently; call `catch_up` periodically (and after long pauses) to drain "
-    "them."
+    "them. The subspace tools that are not in your tool list are listed under "
+    "subspace_subspace in the MCP servers section of the system prompt: call them "
+    "with call_mcp_tool, with ServerName 'subspace_subspace'."
 )
 
 
@@ -2041,6 +2071,10 @@ class AgyClient(DaemonClient):
         self._register_lock = anyio.Lock()
         # The ids of the items that a send has now.
         self._sending: set[str] = set()
+        # When agy first listed the tools (monotonic), and whether a claim has
+        # told the model that its turn has no subspace tools.
+        self._tools_listed_at: float | None = None
+        self._new_turn_asked = False
 
     @property
     def channel_label(self) -> str:
@@ -2258,6 +2292,21 @@ class AgyClient(DaemonClient):
         self._connect_asked_at = now
         return True
 
+    def note_tools_listed(self) -> None:
+        if self._tools_listed_at is None:
+            self._tools_listed_at = time.monotonic()
+
+    def _should_ask_new_turn(self, invocation_num: object) -> bool:
+        """True once, at the first model call of a turn that can have started
+        before agy listed the tools."""
+        if invocation_num != 0 or self._new_turn_asked:
+            return False
+        listed = self._tools_listed_at
+        if listed is not None and time.monotonic() - listed >= AGY_TOOLS_TURN_SECONDS:
+            return False
+        self._new_turn_asked = True
+        return True
+
     # ---- the claim of the PreInvocation hook ----------------------------- #
 
     def _take_deliverable(self) -> list[dict]:
@@ -2357,8 +2406,8 @@ class AgyClient(DaemonClient):
     async def _serve_hook(self, stream) -> None:
         """One connection. The connect script: {route, address, token} in,
         {route, ok, detail} out. The PreInvocation hook: {claim,
-        conversation_id} in, {claimed, count, content, ask_connect}
-        out, then {done} in if count > 0. A connection that ends before "done"
+        conversation_id, invocation_num} in, {claimed, count, content,
+        ask_connect, ask_new_turn} out, then {done} in if count > 0. A connection that ends before "done"
         abandons the claim."""
         lines = BufferedByteReceiveStream(stream)
         request = await _read_ipc_line(lines, IPC_REQUEST_SECONDS)
@@ -2382,8 +2431,12 @@ class AgyClient(DaemonClient):
         settled = False
         try:
             items = await self.agy_claim(conversation_id)
-            ask = conversation_id == self.lock_session() and self._should_ask_connect()
-            await stream.send(_agy_claimed_reply(items, ask_connect=ask))
+            main = conversation_id == self.lock_session()
+            ask = main and self._should_ask_connect()
+            new_turn = main and self._should_ask_new_turn(request.get("invocation_num"))
+            await stream.send(
+                _agy_claimed_reply(items, ask_connect=ask, ask_new_turn=new_turn)
+            )
             if not items:
                 settled = True
                 return
@@ -2402,12 +2455,15 @@ class AgyClient(DaemonClient):
                 self._claim_open = False
 
 
-def _agy_claimed_reply(items: list[dict], *, ask_connect: bool) -> bytes:
+def _agy_claimed_reply(
+    items: list[dict], *, ask_connect: bool, ask_new_turn: bool = False
+) -> bytes:
     reply = {
         "type": "claimed",
         "count": len(items),
         "content": agy_message_text(items) if items else "",
         "ask_connect": ask_connect,
+        "ask_new_turn": ask_new_turn,
     }
     return json.dumps(reply).encode() + b"\n"
 
@@ -4246,6 +4302,28 @@ def _note_agy_tool_calls(client: AgyClient) -> None:
     server.request_handlers[CallToolRequest] = with_root
 
 
+def _note_agy_tool_lists(client: AgyClient) -> None:
+    """Tell the agy client when agy lists the tools."""
+    server = mcp._mcp_server
+    handler = server.request_handlers[ListToolsRequest]
+
+    async def noting(request: ListToolsRequest):
+        result = await handler(request)
+        client.note_tools_listed()
+        return result
+
+    server.request_handlers[ListToolsRequest] = noting
+
+
+def _mark_agy_eager_tools() -> None:
+    """Make agy give the model the tools of AGY_EAGER_TOOLS directly."""
+    for name in AGY_EAGER_TOOLS:
+        tool = mcp._tool_manager.get_tool(name)
+        if tool is None:
+            raise KeyError(f"no tool {name!r} to mark as always loaded")
+        tool.meta = {**(tool.meta or {}), AGY_ALWAYS_LOAD_META: True}
+
+
 def _note_codex_tool_calls(client: CodexClient) -> None:
     """Give each tool call's _meta.threadId and _meta.sessionId to the Codex
     client before the tool runs. A model tool call has both; a hook call has
@@ -4277,7 +4355,9 @@ async def _serve() -> None:
     codex = DAEMON if isinstance(DAEMON, CodexClient) else None
     if agy is not None:
         server.instructions = AGY_INSTRUCTIONS
+        _mark_agy_eager_tools()
         _note_agy_tool_calls(agy)
+        _note_agy_tool_lists(agy)
     if codex is not None:
         server.instructions = CODEX_INSTRUCTIONS
         _note_codex_tool_calls(codex)

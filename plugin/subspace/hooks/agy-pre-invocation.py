@@ -10,7 +10,8 @@ docs/specs/2026-12-10-agy-plugin.md in the subspace repo). The claim has a
 If the hook ends before that, the relay keeps them for the next claim.
 
 The relay also says when the agent should run subspace-agy-connect, which
-gives the relay the route. The hook then adds that request.
+gives the relay the route, and when the turn can have started before agy
+loaded the subspace tools. The hook then adds that request or that notice.
 
 agy runs this hook with the agy process as its parent and the plugin root as
 its working directory. stdlib only: it runs before each model call, and must
@@ -50,6 +51,16 @@ def connect_request(plugin_root: Path) -> str:
     )
 
 
+NEW_TURN_REQUEST = (
+    "The subspace tools (MCP server subspace_subspace, for example register_agent "
+    "and dm) can be missing from your tool list in this turn: agy started this "
+    "turn before they loaded. Each later turn has them. If you need a subspace "
+    "tool and it is not in your tool list, call `schedule` with DurationSeconds 1 "
+    "and a Prompt that says what to do next, then end this turn, and use the "
+    "subspace tools in the turn that the timer starts."
+)
+
+
 def build_output(reply: dict, plugin_root: Path) -> dict:
     """The hook output for the relay's reply to a claim."""
     steps: list[dict] = []
@@ -61,6 +72,8 @@ def build_output(reply: dict, plugin_root: Path) -> dict:
         steps.append({"systemMessage": {"systemMessage": content}})
     if reply.get("ask_connect"):
         steps.append({"systemMessage": {"systemMessage": connect_request(plugin_root)}})
+    if reply.get("ask_new_turn"):
+        steps.append({"systemMessage": {"systemMessage": NEW_TURN_REQUEST}})
     return {"injectSteps": steps} if steps else {}
 
 
@@ -74,6 +87,7 @@ async def claim(
     conversation_id: str,
     plugin_root: Path,
     connect_seconds: float = CONNECT_SECONDS,
+    invocation_num: int | None = None,
 ) -> bool:
     """Claim, write the output, and confirm. Returns False if nothing was
     written."""
@@ -84,7 +98,12 @@ async def claim(
     written = False
     try:
         await hook_ipc.send(
-            writer, {"type": "claim", "conversation_id": conversation_id}
+            writer,
+            {
+                "type": "claim",
+                "conversation_id": conversation_id,
+                "invocation_num": invocation_num,
+            },
         )
         line = await asyncio.wait_for(reader.readline(), REPLY_SECONDS)
         reply = json.loads(line)
@@ -113,6 +132,10 @@ def main() -> None:
     conversation_id = (
         payload.get("conversationId") if isinstance(payload, dict) else None
     )
+    # 0 at the first model call of a turn.
+    invocation_num = payload.get("invocationNum") if isinstance(payload, dict) else None
+    if not isinstance(invocation_num, int):
+        invocation_num = None
     data_dir = os.environ.get("PLUGIN_DATA")
     agy_pid = os.getppid()
     written = False
@@ -131,7 +154,7 @@ def main() -> None:
             plugin_root = Path(os.environ.get("PLUGIN_ROOT") or PLUGIN_ROOT)
             wait = STARTING_CONNECT_SECONDS if starting else CONNECT_SECONDS
             written = asyncio.run(
-                claim(socket_path, conversation_id, plugin_root, wait)
+                claim(socket_path, conversation_id, plugin_root, wait, invocation_num)
             )
     if not written:
         _write({})
