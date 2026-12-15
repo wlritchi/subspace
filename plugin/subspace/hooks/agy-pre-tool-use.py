@@ -9,6 +9,8 @@ For each other tool call the hook writes nothing. agy reads an empty object
 stdlib only.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import sys

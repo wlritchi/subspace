@@ -18,6 +18,8 @@ its working directory. stdlib only: it runs before each model call, and must
 be fast.
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -117,7 +119,8 @@ async def claim(
         if reply.get("count"):
             await hook_ipc.send(writer, {"type": "done"})
         return True
-    except (OSError, TimeoutError, ValueError):
+    # asyncio.TimeoutError: before Python 3.11, wait_for does not raise TimeoutError.
+    except (OSError, asyncio.TimeoutError, ValueError):
         # With no "done", the relay keeps the items for the next claim.
         return written
     finally:

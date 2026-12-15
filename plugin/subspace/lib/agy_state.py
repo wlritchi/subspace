@@ -11,8 +11,11 @@ that it has open, so the relay finds that conversation from /proc/locks.
 Each function takes the /proc root as an argument, so that the tests can give
 fixture files.
 
-stdlib only, so the hooks can run without building a dependency environment.
+stdlib only and Python 3.9, because the hooks run with the python3 on the PATH
+(tests/relay/test_unit_python_floor.py).
 """
+
+from __future__ import annotations
 
 import os
 import stat

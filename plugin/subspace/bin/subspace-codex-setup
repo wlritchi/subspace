@@ -12,6 +12,8 @@ at each change of the plugin, but the trust of a user-level hook stays, so the
 user reviews these hooks once, in /hooks. The setup is idempotent. stdlib only.
 """
 
+from __future__ import annotations
+
 import argparse
 import sys
 from pathlib import Path

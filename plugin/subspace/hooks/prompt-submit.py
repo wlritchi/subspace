@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run -qs
+#!/usr/bin/env python3
 # vim: filetype=python
 """UserPromptSubmit hook for the subspace plugin.
 
@@ -18,10 +18,7 @@ Entirely best-effort: any failure is swallowed so a prompt is never refused
 because of us, and every wait is bounded.
 """
 
-# /// script
-# requires-python = ">=3.12"
-# dependencies = []
-# ///
+from __future__ import annotations
 
 import asyncio
 import json
@@ -95,7 +92,8 @@ async def claim(
         emit(json.dumps(build_output(content)))
         await hook_ipc.send(writer, {"type": "done"})
         return True
-    except (OSError, TimeoutError, ValueError):
+    # asyncio.TimeoutError: before Python 3.11, wait_for does not raise TimeoutError.
+    except (OSError, asyncio.TimeoutError, ValueError):
         return False
     finally:
         await hook_ipc.close(writer)

@@ -9,6 +9,8 @@ The hook writes nothing: no output lets the agent stop. It does not wait for
 the relay. stdlib only.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import socket

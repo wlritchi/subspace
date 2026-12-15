@@ -16,7 +16,9 @@ credentials.
 - `plugin/subspace/` — the Claude Code plugin, which is also the Antigravity CLI
   (agy) plugin and the Codex CLI plugin: the stdio MCP relay (`mcp/`), its
   hooks, and the modules they import (`lib/`). `.claude-plugin/marketplace.json`
-  makes this repository a plugin marketplace.
+  makes this repository a plugin marketplace. The plugin needs `uv` on the
+  PATH for the relay. The hooks and the commands in `bin/` run with `python3`,
+  3.9 or newer (the macOS system Python is 3.9).
 - `scripts/` — one-off maintenance scripts
 - `tests/` — unit tests (`tests/relay/` for the plugin)
 - `Dockerfile` — container image, built from the repository root

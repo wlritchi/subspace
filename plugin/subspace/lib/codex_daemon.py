@@ -5,7 +5,8 @@ daemon, and the user-level hooks that start and feed the relay.
 
 The design is docs/specs/2026-12-15-codex-plugin.md in the subspace repo.
 
-stdlib only, so the setup command runs with a plain python3.
+stdlib only and Python 3.9, because the setup command runs with the python3 on
+the PATH (tests/relay/test_unit_python_floor.py).
 """
 
 from __future__ import annotations

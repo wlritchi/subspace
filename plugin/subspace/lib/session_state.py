@@ -15,8 +15,11 @@ parent chain until it finds the Claude Code process. The hook then writes the
 session id to a per-instance state file keyed by that pid, and the server reads
 it on demand, falling back to the env var.
 
-stdlib only, so the hook can run without building a dependency environment.
+stdlib only and Python 3.9, because the hooks run with the python3 on the PATH
+(tests/relay/test_unit_python_floor.py).
 """
+
+from __future__ import annotations
 
 import json
 import os
@@ -257,7 +260,7 @@ def take_resume(claude_pid: int) -> tuple[str, float] | None:
     written = data.get("written")
     if not isinstance(session_id, str) or not session_id:
         return None
-    if not isinstance(written, int | float):
+    if not isinstance(written, (int, float)):
         return None
     return session_id, max(0.0, time.time() - written)
 

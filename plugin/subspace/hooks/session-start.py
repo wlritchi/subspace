@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run -qs
+#!/usr/bin/env python3
 # vim: filetype=python
 """SessionStart hook for the subspace plugin.
 
@@ -22,10 +22,7 @@ Entirely best-effort: any failure is swallowed so a session never fails to start
 because of us, and every wait is bounded.
 """
 
-# /// script
-# requires-python = ">=3.12"
-# dependencies = []
-# ///
+from __future__ import annotations
 
 import asyncio
 import json

@@ -2,8 +2,11 @@
 """The hooks' side of the relay's local socket (see session_state.ipc_path):
 newline-delimited JSON objects.
 
-stdlib only, so the hooks can run without building a dependency environment.
+stdlib only and Python 3.9, because the hooks run with the python3 on the PATH
+(tests/relay/test_unit_python_floor.py).
 """
+
+from __future__ import annotations
 
 import asyncio
 import contextlib
@@ -28,7 +31,9 @@ async def connect(
             return await asyncio.wait_for(
                 asyncio.open_unix_connection(str(path)), timeout=timeout
             )
-        except (OSError, TimeoutError):
+        # Before Python 3.11, wait_for raises asyncio.TimeoutError, which is
+        # not the builtin TimeoutError.
+        except (OSError, asyncio.TimeoutError):
             if time.monotonic() + CONNECT_POLL_SECONDS >= deadline:
                 return None
             await asyncio.sleep(CONNECT_POLL_SECONDS)

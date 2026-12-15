@@ -5,6 +5,8 @@ stopped: the SessionStart hook says the start is a resume, and the
 UserPromptSubmit hook claims them on the first prompt (a fake relay socket
 stands in for the MCP server)."""
 
+from __future__ import annotations
+
 import asyncio
 import importlib.util
 import io
@@ -13,7 +15,6 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Self
 
 import pytest
 
@@ -114,7 +115,7 @@ class FakeRelay:
         self.closed = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
 
-    async def __aenter__(self) -> Self:
+    async def __aenter__(self) -> FakeRelay:
         self._server = await asyncio.start_unix_server(self._serve, str(self.path))
         return self
 

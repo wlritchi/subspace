@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uv run -qs \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.py\""
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.py\""
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uv run -qs \"${CLAUDE_PLUGIN_ROOT}/hooks/prompt-submit.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/prompt-submit.py\"",
             "timeout": 30
           }
         ]
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uv run -qs \"${CLAUDE_PLUGIN_ROOT}/hooks/compaction-audit.py\""
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/compaction-audit.py\""
           }
         ]
       }

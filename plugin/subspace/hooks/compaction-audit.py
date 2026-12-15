@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run -qs
+#!/usr/bin/env python3
 # vim: filetype=python
 """PostCompact hook for the subspace plugin: a compaction audit breadcrumb.
 
@@ -30,10 +30,7 @@ Entirely best-effort: any failure is swallowed so a compaction never fails becau
 of us. Fleet observability only.
 """
 
-# /// script
-# requires-python = ">=3.12"
-# dependencies = []
-# ///
+from __future__ import annotations
 
 import json
 import os
