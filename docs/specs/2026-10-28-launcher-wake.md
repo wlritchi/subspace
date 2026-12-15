@@ -59,9 +59,14 @@ that handle, and takes precedence over the account webhook.
 id = "default"
 
 [[account.webhook]]   # no handle: every session in the account
-url = "https://hyperspace.example/v1/wake/claude-code"
+url = "https://hyperspace.example/v1/wake/{harness}"
 key_file = "/etc/subspace-keys/hyperspace"
 ```
+
+The server puts the session's harness (see `2026-12-10-agy-plugin.md`) in place of
+`{harness}`. A URL with a fixed harness, such as `/v1/wake/claude-code`, sends
+the wake of a session of a different harness to the wrong path, and hyperspace
+answers `404`.
 
 A session that holds a handle wakes for its messages in channels and DMs. A
 session with no handle wakes for **DM messages only**. A session whose handle
