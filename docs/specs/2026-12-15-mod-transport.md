@@ -273,9 +273,8 @@ Each build records the move:
 - 2.1.346 also writes `movedFromSessionId: "<old>"` in the new job's
   `jobs/<short id>/state.json`.
 
-A relay could use these to move the old id's state to the new id, for example
-with a server request that the new session sends. This is a separate piece of
-work, and it applies to every transport.
+The relay uses these to move the old id's state to the new id, for every
+transport: see the [session move spec](2026-12-15-session-move.md).
 
 ## Recommendation
 
@@ -312,8 +311,6 @@ work, and it applies to every transport.
   as a stopgap until the mod transport ships?
 - In mod mode, should the text name the sender and the context on the first
   line, as the agy delivery does?
-- Should the relay move the old id's state after a move, or should the server
-  link the two ids?
 
 ## Implementation
 
@@ -436,6 +433,9 @@ marketplace.
 | Channel session: channel event, no prompt                  | yes               | not tested        | not tested        |
 
 After the person leaves the agents view with Esc, the terminal attaches to the
-moved copy, and the host's module stays without a surface. A DM to the old id
-waits unacked in the host's relay. That is the session-id move in
-[A gap in both directions](#a-gap-in-both-directions-moves-change-the-session-id).
+moved copy, and the host's module stays without a surface. With a server
+before `move_session`, a DM to the old id waits unacked in the host's relay
+(see
+[A gap in both directions](#a-gap-in-both-directions-moves-change-the-session-id)).
+With `move_session`, the server sends it to the moved copy (see the
+[session move spec](2026-12-15-session-move.md)).
