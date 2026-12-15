@@ -238,9 +238,11 @@ def is_private_dir(path: Path) -> bool:
 
 
 def make_private_dir(path: Path) -> bool:
-    """Set mode 0700 on `path` if it is a directory of this user, and return
-    is_private_dir(path). agy makes the plugin data directory with the umask
-    (usually mode 0755), and nothing else makes it private."""
+    """Set mode 0700 on `path` if it is a directory of this user that no other
+    user can write, and return is_private_dir(path). agy makes the plugin data
+    directory with the umask (usually mode 0755), and nothing else makes it
+    private. A directory that others could write stays refused: it can already
+    hold their sockets."""
     if is_private_dir(path):
         return True
     if not hasattr(os, "getuid"):
@@ -251,7 +253,8 @@ def make_private_dir(path: Path) -> bool:
     except OSError:
         return False
     try:
-        if os.fstat(fd).st_uid == os.getuid():
+        info = os.fstat(fd)
+        if info.st_uid == os.getuid() and not info.st_mode & 0o022:
             os.fchmod(fd, 0o700)
     except OSError:
         pass

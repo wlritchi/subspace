@@ -170,7 +170,9 @@ This is the id that hooks get, that names the presence lock, and that
   directory with mode `0700`), and the hooks find the socket by their parent
   pid. agy makes the data directory with the umask (usually mode `0755`), so
   the relay, the hooks and the connect script set mode `0700` on it if it is a
-  directory of this user (not a symlink).
+  directory of this user (not a symlink) that no other user can write. A
+  directory that others can write can already hold their sockets, so it stays
+  refused.
 - **The registered conversation.** It is the conversation whose presence lock
   the agy process holds. The relay reads `/proc/locks`, and finds the lock
   file in the presence directory by its inode. Each `PreInvocation` hook

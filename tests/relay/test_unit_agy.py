@@ -202,6 +202,15 @@ def test_make_private_dir(tmp_path):
     assert agy_state.make_private_dir(shared)
 
 
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o777])
+def test_make_private_dir_refuses_a_dir_that_others_could_write(tmp_path, mode):
+    shared = tmp_path / "s"
+    shared.mkdir()
+    shared.chmod(mode)
+    assert not agy_state.make_private_dir(shared)
+    assert shared.stat().st_mode & 0o777 == mode
+
+
 def test_make_private_dir_does_not_follow_a_symlink(tmp_path):
     target = tmp_path / "t"
     target.mkdir()
