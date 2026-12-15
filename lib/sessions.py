@@ -82,6 +82,9 @@ class SessionRecord:
     wake_sent_at: float = 0.0
     wake_covered: int = 0
     harness: str = DEFAULT_HARNESS
+    # The key of the session that this session's conversation moved to, or "".
+    # A DM or a mention for this session goes there.
+    moved_to: str = ""
 
     @property
     def account(self) -> str:
@@ -108,6 +111,7 @@ class SessionRecord:
             wake_sent_at=float(data.get("wake_sent_at", 0.0)),
             wake_covered=int(data.get("wake_covered", 0)),
             harness=normalize_harness(data.get("harness")),
+            moved_to=str(data.get("moved_to", "")),
         )
 
 
@@ -369,6 +373,53 @@ class SessionRegistry:
         record = self._by_key.get(key)
         if record is not None:
             record.last_acked = now
+
+    def follow_moves(self, key: str) -> str:
+        """The key that a message for ``key`` goes to: the end of its chain of
+        moves, or ``key`` if it did not move. ``move`` keeps each chain one link
+        long; the limit protects against a loop in edited files."""
+        seen: set[str] = set()
+        while key not in seen:
+            seen.add(key)
+            record = self._by_key.get(key)
+            if record is None or not record.moved_to:
+                return key
+            key = record.moved_to
+        return key
+
+    def move(self, old: str, new: str, now: float) -> str:
+        """Move the session ``old`` to ``new``: the handle with its description
+        and capabilities, the default threshold, and the wake state. ``old`` then
+        forwards to ``new``, and so do the sessions that forwarded to ``old``.
+        Returns the handle that moved, or "". If ``new`` holds a handle, it keeps
+        it, and ``old`` loses its handle. Both records must exist."""
+        source = self._by_key[old]
+        target = self._by_key[new]
+        moved_handle = ""
+        if source.handle and not target.handle:
+            moved_handle = source.handle
+            target.handle = source.handle
+            target.description = source.description
+            target.capabilities = source.capabilities
+            target.registered_at = source.registered_at
+            target.default_threshold = source.default_threshold
+        self._clear_handle(source)
+        if target.handle:
+            self._by_handle[(target.account, target.handle)] = new
+        target.wake_sent_at = max(target.wake_sent_at, source.wake_sent_at)
+        target.wake_covered = max(target.wake_covered, source.wake_covered)
+        target.last_acked = max(target.last_acked, source.last_acked)
+        target.last_seen = max(target.last_seen, now)
+        target.moved_to = ""
+        source.moved_to = new
+        source.last_seen = now
+        self.persist(source)
+        self.persist(target)
+        for record in self._by_key.values():
+            if record.moved_to == old:
+                record.moved_to = new
+                self.persist(record)
+        return moved_handle
 
     def remove(self, key: str) -> None:
         # Keep failed removals registered so the next reaper pass can retry.

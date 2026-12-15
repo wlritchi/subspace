@@ -106,6 +106,31 @@ def mark_dispatched(entry: dict) -> None:
     delete(str(entry.get("session_id", "")), str(entry.get("id", "")))
 
 
+def move_session(old: str, new: str) -> int:
+    """Move every callback of session ``old`` to session ``new``. Returns the
+    number moved."""
+    source = _session_dir(old)
+    if not source.is_dir():
+        return 0
+    target = _session_dir(new)
+    target.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for path in sorted(source.glob("*.json")):
+        try:
+            entry = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        entry["session_id"] = new
+        out = target / path.name
+        tmp = out.with_name(f".{path.name}.tmp")
+        tmp.write_text(json.dumps(entry))
+        os.replace(tmp, out)
+        path.unlink(missing_ok=True)
+        moved += 1
+    shutil.rmtree(source, ignore_errors=True)
+    return moved
+
+
 def delete_session(session_id: str) -> None:
     """Remove every callback for `session_id`."""
     shutil.rmtree(_session_dir(session_id), ignore_errors=True)

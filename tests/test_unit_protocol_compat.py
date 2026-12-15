@@ -133,8 +133,8 @@ def test_compatible_change_is_minor(old: str, new: str) -> None:
             id="value removed from a type the server accepts",
         ),
         pytest.param(
-            "    | MessageStatus\n    | Whoami\n)",
-            "    | Whoami\n)",
+            "    | MessageStatus\n    | Whoami\n",
+            "    | Whoami\n",
             "message_status: the server no longer accepts this frame",
             id="client frame removed",
         ),

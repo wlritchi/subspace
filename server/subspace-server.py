@@ -988,6 +988,9 @@ async def _dispatch_frame(conn: Connection, msg: dict, kind: object) -> None:
     elif kind == proto.MESSAGE_STATUS:
         await _handle_message_status(websocket, conn, msg)
 
+    elif kind == proto.MOVE_SESSION:
+        await _handle_move_session(websocket, conn, msg)
+
     else:
         # No silent drops: an unknown type means a newer client is speaking a verb
         # this server predates. Reply ERROR so the skew fails loudly on the client
@@ -1040,6 +1043,11 @@ async def _handle_register(conn: Connection, msg: dict) -> None:
     await _attach(conn, key, session_id)
     if harness is not None:
         SESSIONS.set_harness(key, harness)
+    record = SESSIONS.get(key)
+    if record is not None and record.moved_to:
+        # For example the relay of an agents-view host that reconnects after the
+        # move: tell it again, so that it stops using the old id.
+        await _send_moved_notice(conn, key, SESSIONS.follow_moves(key))
     # Only a new session takes the handle. An existing one keeps whatever handle
     # it has now, so a reconnect does not undo a rename or an unregister.
     if handle and not existed and SESSIONS.by_handle(conn.account_id, handle) is None:
@@ -1051,6 +1059,112 @@ async def _handle_register(conn: Connection, msg: dict) -> None:
             idle=_handle_idle_seconds(),
         )
         _wake(key)
+
+
+_MOVE_SEQ = itertools.count(1)
+
+
+async def _send_moved_notice(conn: Connection, old: str, new: str) -> None:
+    """Tell a connection of session ``old`` that the session moved to ``new``,
+    and detach it."""
+    payload = {
+        "type": proto.NOTIFY,
+        "id": f"moved:{next(_MOVE_SEQ)}",
+        "content": (
+            "This session moved to "
+            f"{sessions.session_ref(sessions.split_key(new)[1])}, and its "
+            "messages go there now."
+        ),
+        "meta": {
+            "kind": "session_moved",
+            "session": sessions.split_key(new)[1],
+            "level": "direct",
+            "threshold": "direct",
+        },
+    }
+    await _send_notify(conn, old, payload)
+    if conn.session_key == old:
+        await _detach(conn)
+
+
+async def _handle_move_session(websocket, conn: Connection, msg: dict) -> None:
+    """Move the state of the session ``from_session_id`` to the session of the
+    request, after the agent program moved its conversation to a new session
+    id. See MoveSession in the protocol."""
+    new = _session_key_for(conn, msg)
+    if not new:
+        await _send(websocket, proto.ERROR, msg, error="no session id")
+        return
+    from_id = msg.get("from_session_id")
+    try:
+        if not isinstance(from_id, str):
+            raise sessions.InvalidSessionId(f"invalid session id {from_id!r}")
+        sessions.validate_session_id(from_id)
+    except sessions.SessionError as exc:
+        await _send(websocket, proto.ERROR, msg, error=str(exc))
+        return
+    old = sessions.session_key(conn.account_id, from_id)
+    if old == new:
+        await _send(
+            websocket, proto.ERROR, msg, error="a session cannot move to itself"
+        )
+        return
+    counts: dict[str, object] = {
+        "topics": 0,
+        "pr_subscriptions": 0,
+        "callbacks": 0,
+        "handle": "",
+    }
+    source = SESSIONS.get(old)
+    if source is not None and source.moved_to:
+        if source.moved_to != new:
+            await _send(
+                websocket,
+                proto.ERROR,
+                msg,
+                error=(
+                    f"session {from_id!r} already moved to another session, "
+                    f"{sessions.session_ref(sessions.split_key(source.moved_to)[1])}"
+                ),
+            )
+            return
+        await _send(websocket, proto.SESSION_MOVED, msg, **counts)
+        return
+    if source is None:
+        # The old session never connected, so it has no state. The record
+        # keeps the link for a message that names the old id.
+        _ensure_session(old)
+    SESSIONS.ensure(new, time.time())
+    data_dir = settings.data_dir()
+    topics = 0
+    for topic in TOPICS.values():
+        if old not in topic.members:
+            continue
+        topic.rekey_member(old, new)
+        message_topic.delete_subscriber(data_dir, topic, old)
+        if new in topic.members:
+            message_topic.save_subscriber(data_dir, topic, new)
+        message_topic.save_state(data_dir, topic)
+        topics += 1
+    trackers = 0
+    for tracker in TRACKERS.values():
+        if pr_monitor.rekey_subscriber(tracker, old, new):
+            trackers += 1
+            tracker.wake.set()
+    callbacks = scheduler.move_session(old, new)
+    handle = SESSIONS.move(old, new, time.time())
+    counts.update(
+        topics=topics, pr_subscriptions=trackers, callbacks=callbacks, handle=handle
+    )
+    print(
+        f"subspace: moved session {old} to {new}: {topics} topics, {trackers} PR "
+        f"subscriptions, {callbacks} callbacks, handle {handle or '-'}",
+        file=sys.stderr,
+    )
+    for other in list(CONNECTIONS.get(old, ())):
+        await _send_moved_notice(other, old, new)
+    _wake(new)
+    await _send(websocket, proto.SESSION_MOVED, msg, **counts)
 
 
 async def _handle_whoami(conn: Connection, msg: dict) -> None:
@@ -1854,6 +1968,7 @@ def _resolve_recipient(conn: Connection, ref: str) -> sessions.SessionRecord | N
         return None
     if key is None:
         return _resolve_handle(ref, conn.account_id)
+    key = SESSIONS.follow_moves(key)
     _ensure_session(key)
     return SESSIONS.get(key)
 
@@ -1866,7 +1981,7 @@ def _mention_key(conn: Connection, ref: str) -> str:
     except sessions.SessionError:
         return ref
     if key is not None:
-        return key
+        return SESSIONS.follow_moves(key)
     target = _resolve_handle(ref, conn.account_id)
     return target.key if target is not None else ref
 

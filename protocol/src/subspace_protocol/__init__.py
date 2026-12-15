@@ -91,6 +91,7 @@ LIST_SUBSCRIPTIONS: Final = "list_subscriptions"
 REACT: Final = "react"
 MESSAGE_STATUS: Final = "message_status"
 WHOAMI: Final = "whoami"
+MOVE_SESSION: Final = "move_session"
 
 # Server -> client
 NOTIFY: Final = "notify"
@@ -108,6 +109,7 @@ CHANNEL_LIST: Final = "channel_list"
 SUBSCRIPTION_LIST: Final = "subscription_list"
 MESSAGE_STATUS_RESULT: Final = "message_status_result"
 WHOAMI_RESULT: Final = "whoami_result"
+SESSION_MOVED: Final = "session_moved"
 ERROR: Final = "error"
 
 # --------------------------------------------------------------------------- #
@@ -313,6 +315,18 @@ class HandleLostMeta(TypedDict):
     threshold: Literal["direct"]
 
 
+class SessionMovedMeta(TypedDict):
+    """The agent program moved this session's conversation to the session
+    ``session``, and its state went there. The server detached this
+    connection. A client does not show this to the agent and does not
+    register the old session id again."""
+
+    kind: Literal["session_moved"]
+    session: str
+    level: Literal["direct"]
+    threshold: Literal["direct"]
+
+
 NotifyMeta = (
     CallbackMeta
     | PrTruncatedMeta
@@ -322,6 +336,7 @@ NotifyMeta = (
     | SuccessionMeta
     | MultipleConnectionsMeta
     | HandleLostMeta
+    | SessionMovedMeta
 )
 
 # --------------------------------------------------------------------------- #
@@ -627,6 +642,26 @@ class Whoami(TypedDict):
     req_id: ReqId
 
 
+class MoveSession(TypedDict):
+    """The agent program moved the conversation of session ``from_session_id``
+    to this session, which has a new id. Move the state of that session in this
+    account to this session: its topic memberships with their unacked
+    messages, its handle, its PR subscriptions, its callbacks and its wake
+    state. Then detach its connections, each after a ``notify`` with
+    ``SessionMovedMeta``. A later DM or mention for the old id goes to this
+    session. Reply: ``session_moved``.
+
+    A move that was already done gets ``session_moved`` again. It is an
+    ``error`` if the old session moved to another session, or if it is this
+    session.
+    """
+
+    type: Literal["move_session"]
+    req_id: ReqId
+    session_id: str
+    from_session_id: str
+
+
 ClientFrame = (
     Register
     | Ack
@@ -655,6 +690,7 @@ ClientFrame = (
     | React
     | MessageStatus
     | Whoami
+    | MoveSession
 )
 
 # --------------------------------------------------------------------------- #
@@ -820,6 +856,18 @@ class WhoamiResult(TypedDict):
     session_accounts: NotRequired[list[str]]
 
 
+class SessionMoved(TypedDict):
+    """The counts are what this request moved. They are 0 for a move that was
+    already done."""
+
+    type: Literal["session_moved"]
+    req_id: ReqId
+    topics: int
+    pr_subscriptions: int
+    callbacks: int
+    handle: str  # the handle that moved, or ""
+
+
 class Error(TypedDict):
     """A failed request. ``req_id`` is present if the request had one."""
 
@@ -844,5 +892,6 @@ ServerFrame = (
     | SubscriptionList
     | MessageStatusResult
     | WhoamiResult
+    | SessionMoved
     | Error
 )

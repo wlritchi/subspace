@@ -1149,6 +1149,24 @@ def save_subscriber(t: PRTracker, session_id: str) -> None:
     )
 
 
+def rekey_subscriber(t: PRTracker, old: str, new: str) -> bool:
+    """Move the subscription of ``old`` (acked set and missed count) to ``new``,
+    and persist the change. If ``new`` is already a subscriber, it keeps its own
+    state. Returns False if ``old`` is not a subscriber."""
+    if old not in t.subscribers or old == new:
+        return False
+    t.subscribers.discard(old)
+    acked = t.acked.pop(old, set())
+    missed = t.missed.pop(old, 0)
+    if new not in t.subscribers:
+        t.subscribers.add(new)
+        t.acked[new] = acked
+        t.missed[new] = missed
+        save_subscriber(t, new)
+    delete_subscriber(t, old)
+    return True
+
+
 def delete_subscriber(t: PRTracker, session_id: str) -> None:
     try:
         path = storage.key_path(_tracker_dir(t.storage_key), session_id, prefix="sub-")
