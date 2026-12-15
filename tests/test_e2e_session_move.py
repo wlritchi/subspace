@@ -7,6 +7,7 @@ from collections.abc import Iterator
 
 import pytest
 
+import accounts
 import subspace_protocol as proto
 from _harness import free_port, server_env, server_process
 from _wsclient import Client
@@ -14,11 +15,28 @@ from _wsclient import Client
 pytestmark = pytest.mark.slow
 
 MASTER = "master-test-token"
+LIMITED: dict[str, str] = {}
 
 
 @pytest.fixture(scope="module")
 def port(tmp_path_factory: pytest.TempPathFactory) -> Iterator[int]:
     data_dir = tmp_path_factory.mktemp("move")
+    token, credential_id, digest = accounts.new_token()
+    LIMITED["token"] = token
+    (data_dir / "accounts.toml").write_text(
+        f"""
+[[account]]
+id = "lim"
+permissions = ["schedule"]
+
+[account.limits]
+callbacks = 1
+
+[[account.credential]]
+id = "{credential_id}"
+secret_sha256 = "{digest}"
+"""
+    )
     p = free_port()
     env = server_env(p, data_dir)
     env["SUBSPACE_TOKEN"] = MASTER
@@ -172,5 +190,31 @@ def test_chained_and_unknown_moves(port: int) -> None:
         assert "unseen id" in frame["content"]
         await sender.close()
         await c.close()
+
+    asyncio.run(scenario())
+
+
+def test_move_respects_session_limits(port: int) -> None:
+    async def scenario() -> None:
+        clients = []
+        for session_id in ("mv4-a", "mv4-b"):
+            client = await Client.open(port, LIMITED["token"])
+            await client.register(session_id)
+            reply = await client.request(
+                {
+                    "type": proto.SCHEDULE,
+                    "session_id": session_id,
+                    "delay_seconds": 3600,
+                }
+            )
+            assert reply["type"] == proto.SCHEDULED, reply
+            clients.append(client)
+        reply = await _move(clients[1], "mv4-b", "mv4-a")
+        assert reply["type"] == proto.ERROR
+        assert "callbacks" in reply["error"]
+        reply = await clients[1].request({"type": proto.LIST, "session_id": "mv4-b"})
+        assert len(reply["items"]) == 1
+        for client in clients:
+            await client.close()
 
     asyncio.run(scenario())

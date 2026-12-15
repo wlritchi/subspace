@@ -1087,6 +1087,35 @@ async def _send_moved_notice(conn: Connection, old: str, new: str) -> None:
         await _detach(conn)
 
 
+def _move_limit_error(conn: Connection, old: str, new: str) -> str | None:
+    """An error string if session ``new`` with the state of ``old`` would be
+    above a per-session limit of the account, else None. Without this check,
+    moves could put the state of many sessions into one."""
+    account = conn.account
+    if account is None:
+        return "account removed"
+    both = {old, new}
+    used = {
+        "channels": sum(
+            1
+            for t in TOPICS.values()
+            if t.kind == "channel" and not both.isdisjoint(t.members)
+        ),
+        "pr_subscriptions": sum(
+            1 for t in TRACKERS.values() if not both.isdisjoint(t.subscribers)
+        ),
+        "callbacks": len(scheduler.pending(old)) + len(scheduler.pending(new)),
+    }
+    for limit, count in used.items():
+        value: int | None = getattr(account.limits, limit)
+        if value is not None and count > value:
+            return (
+                f"limit reached: {limit} is {value} for this account, and the "
+                f"moved session would have {count}"
+            )
+    return None
+
+
 async def _handle_move_session(websocket, conn: Connection, msg: dict) -> None:
     """Move the state of the session ``from_session_id`` to the session of the
     request, after the agent program moved its conversation to a new session
@@ -1129,6 +1158,9 @@ async def _handle_move_session(websocket, conn: Connection, msg: dict) -> None:
             )
             return
         await _send(websocket, proto.SESSION_MOVED, msg, **counts)
+        return
+    if (err := _move_limit_error(conn, old, new)) is not None:
+        await _send(websocket, proto.ERROR, msg, error=err)
         return
     if source is None:
         # The old session never connected, so it has no state. The record
