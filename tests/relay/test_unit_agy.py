@@ -39,6 +39,7 @@ def _load(name: str, path: Path):
 pre_invocation = _load("agy_pre_invocation", PLUGIN / "hooks" / "agy-pre-invocation.py")
 pre_tool_use = _load("agy_pre_tool_use", PLUGIN / "hooks" / "agy-pre-tool-use.py")
 connect = _load("subspace_agy_connect", PLUGIN / "bin" / "subspace-agy-connect")
+stop_hook = _load("agy_stop", PLUGIN / "hooks" / "agy-stop.py")
 
 
 @pytest.fixture
@@ -643,6 +644,103 @@ def test_other_harnesses_get_no_agy_meta(relay):
         assert relay.AGY_ALWAYS_LOAD_META not in meta
 
 
+async def _stop(path: Path, conversation_id: str) -> None:
+    async with await anyio.connect_unix(str(path)) as stream:
+        request = {"type": "stop", "conversation_id": conversation_id}
+        await stream.send(json.dumps(request).encode() + b"\n")
+
+
+def _wake_sends(agentapi) -> list[list[str]]:
+    return [args for args, _ in agentapi.calls if args[0] == "send-message"]
+
+
+def test_stop_of_a_turn_with_no_tools_starts_a_new_turn(relay, monkeypatch, data_dir):
+    monkeypatch.setattr(relay, "AGY_TOOLS_WAKE_SECONDS", 0.05)
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._route = ("localhost:39107", "tok")
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        first = await _claim(path, CONV, done=True, invocation_num=0)
+        assert first["ask_new_turn"] is True
+        await _stop(path, CONV)
+        await anyio.sleep(0.3)
+        await _stop(path, CONV)  # the next turn's Stop
+        await anyio.sleep(0.3)
+
+    _serve(client, scenario)
+    assert _wake_sends(agentapi) == [
+        ["send-message", CONV, relay.AGY_TOOLS_WAKE_TEXT]
+    ]  # once
+
+
+def test_no_wake_while_a_turn_runs(relay, monkeypatch, data_dir):
+    # A timer or a message started a turn right after the Stop: that turn's
+    # Stop is the one to wait for.
+    monkeypatch.setattr(relay, "AGY_TOOLS_WAKE_SECONDS", 0.3)
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._route = ("localhost:39107", "tok")
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        await _claim(path, CONV, done=True, invocation_num=0)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_stop, path, CONV)
+            await anyio.sleep(0.1)
+            await _claim(path, CONV, done=True, invocation_num=0)
+        await anyio.sleep(0.4)
+        assert _wake_sends(agentapi) == []
+        assert client._tools_wake_pending is True
+        await _stop(path, CONV)
+        await anyio.sleep(0.5)
+
+    _serve(client, scenario)
+    assert len(_wake_sends(agentapi)) == 1
+
+
+def test_no_wake_after_a_turn_that_had_the_tools(relay, monkeypatch, data_dir):
+    monkeypatch.setattr(relay, "AGY_TOOLS_WAKE_SECONDS", 0.05)
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._route = ("localhost:39107", "tok")
+    client._tools_listed_at = time.monotonic() - relay.AGY_TOOLS_TURN_SECONDS - 1
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        await _claim(path, CONV, done=True, invocation_num=0)
+        await _stop(path, CONV)
+        await anyio.sleep(0.3)
+
+    _serve(client, scenario)
+    assert _wake_sends(agentapi) == []
+
+
+def test_wake_waits_for_the_route(relay, monkeypatch, data_dir):
+    monkeypatch.setattr(relay, "AGY_TOOLS_WAKE_SECONDS", 0.05)
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    path = agy_state.relay_socket(data_dir, AGY_PID)
+
+    async def scenario():
+        await _claim(path, CONV, done=True, invocation_num=0)
+        await _stop(path, CONV)  # no connect yet
+        await anyio.sleep(0.3)
+        assert _wake_sends(agentapi) == []
+        client._route = ("localhost:39107", "tok")
+        await _stop(path, CONV)
+        await anyio.sleep(0.3)
+
+    _serve(client, scenario)
+    assert len(_wake_sends(agentapi)) == 1
+
+
+def test_a_tool_call_of_the_main_conversation_cancels_the_wake(relay, monkeypatch):
+    client, _, _, _ = _agy_client(relay, monkeypatch)
+    assert client._should_ask_new_turn(0)
+    anyio.run(client.note_tool_call, CONV, "subagent-conversation")
+    assert client._tools_wake_pending is True  # a subagent proves nothing
+    anyio.run(client.note_tool_call, CONV, CONV)
+    assert client._tools_wake_pending is False
+
+
 def test_relay_refuses_a_data_dir_that_is_not_private(relay, monkeypatch, data_dir):
     data_dir.chmod(0o755)
     client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
@@ -761,7 +859,7 @@ def test_pre_invocation_output_for_a_new_turn_request(tmp_path):
     assert steps[1] == {
         "systemMessage": {"systemMessage": pre_invocation.NEW_TURN_REQUEST}
     }
-    assert "`schedule`" in pre_invocation.NEW_TURN_REQUEST
+    assert "end this turn" in pre_invocation.NEW_TURN_REQUEST
 
 
 def test_pre_invocation_hook_claims_and_confirms(relay, monkeypatch, data_dir):
@@ -839,6 +937,31 @@ def test_pre_invocation_hook_does_not_wait_for_a_relay_that_never_came(
     assert capsys.readouterr().out.strip() == "{}"
 
 
+def test_stop_hook_tells_the_relay(relay, monkeypatch, data_dir, capsys):
+    monkeypatch.setattr(relay, "AGY_TOOLS_WAKE_SECONDS", 0.05)
+    client, _, agentapi, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._route = ("localhost:39107", "tok")
+    assert client._should_ask_new_turn(0)
+    monkeypatch.setenv("PLUGIN_DATA", str(data_dir))
+    monkeypatch.setattr(stop_hook.os, "getppid", lambda: AGY_PID)
+    monkeypatch.setattr("sys.stdin", _stdin({"conversationId": CONV}))
+
+    async def scenario():
+        await anyio.to_thread.run_sync(stop_hook.main)
+        await anyio.sleep(0.3)
+
+    _serve(client, scenario)
+    assert capsys.readouterr().out == ""  # no output lets the agent stop
+    assert len(_wake_sends(agentapi)) == 1
+
+
+def test_stop_hook_without_a_relay_writes_nothing(monkeypatch, capsys, data_dir):
+    monkeypatch.setenv("PLUGIN_DATA", str(data_dir))
+    monkeypatch.setattr("sys.stdin", _stdin({"conversationId": CONV}))
+    stop_hook.main()
+    assert capsys.readouterr().out == ""
+
+
 def test_agy_manifests_are_valid_json():
     for name in ("mcp_config.json", "hooks.json", ".antigravity-plugin/plugin.json"):
         json.loads((PLUGIN / name).read_text())
@@ -846,6 +969,11 @@ def test_agy_manifests_are_valid_json():
     server = config["mcpServers"]["subspace"]
     assert server["env"] == {"SUBSPACE_HARNESS": "agy"}
     assert "variables" not in server  # variables keep the plugin off
+    hooks = json.loads((PLUGIN / "hooks.json").read_text())["subspace"]
+    for event in ("PreInvocation", "Stop"):
+        [handler] = hooks[event]
+        script = handler["command"].split()[-1]
+        assert (PLUGIN / script).is_file(), script
     assert os.access(PLUGIN / "bin" / "subspace-agy-connect", os.X_OK)
 
 

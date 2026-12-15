@@ -1921,6 +1921,7 @@ def _http_reply(status: int, payload: dict) -> bytes:
 HARNESS_ENV = "SUBSPACE_HARNESS"
 AGY_HARNESS = "agy"
 AGY_ROOT_META = "antigravity.google/root_conversation_id"
+AGY_CONVERSATION_META = "antigravity.google/conversation_id"
 # The relay looks for a /new or /resume in the TUI this often. A hook contact
 # also makes it look.
 AGY_LOCK_POLL_SECONDS = 5.0
@@ -1961,6 +1962,14 @@ AGY_EAGER_TOOLS = (
 # model call comes this soon after the first tools/list can have started before
 # it, and then has no subspace tools.
 AGY_TOOLS_TURN_SECONDS = 10.0
+# A timer that fires while the turn ends does not always get a new tool list,
+# but a send into the idle conversation does. So after the Stop of such a turn,
+# the relay waits this long and then sends AGY_TOOLS_WAKE_TEXT.
+AGY_TOOLS_WAKE_SECONDS = 2.0
+AGY_TOOLS_WAKE_TEXT = (
+    "subspace: the subspace tools (for example register_agent and dm) are in your "
+    "tool list from this turn on. Continue with your task."
+)
 
 AGY_INSTRUCTIONS = (
     "This plugin connects this Antigravity session to subspace. Agent messages, "
@@ -2075,6 +2084,10 @@ class AgyClient(DaemonClient):
         # told the model that its turn has no subspace tools.
         self._tools_listed_at: float | None = None
         self._new_turn_asked = False
+        # True while a turn with no subspace tools waits for the send that
+        # starts a turn with them.
+        self._tools_wake_pending = False
+        self._last_claim_at: float | None = None
 
     @property
     def channel_label(self) -> str:
@@ -2121,9 +2134,14 @@ class AgyClient(DaemonClient):
                 pass  # the reconnect registers it
             return session_id
 
-    async def note_tool_call(self, root_conversation_id: str) -> None:
+    async def note_tool_call(
+        self, root_conversation_id: str, conversation_id: str | None = None
+    ) -> None:
         """A tool call came from `root_conversation_id`. A call that races a
         /new or /resume names a conversation that is not registered yet."""
+        if conversation_id == root_conversation_id:
+            # The main conversation has the tools: it needs no new turn.
+            self._tools_wake_pending = False
         if root_conversation_id != self._registered_session:
             await self.sync_session()
 
@@ -2305,7 +2323,35 @@ class AgyClient(DaemonClient):
         if listed is not None and time.monotonic() - listed >= AGY_TOOLS_TURN_SECONDS:
             return False
         self._new_turn_asked = True
+        self._tools_wake_pending = True
         return True
+
+    async def tools_wake(self, conversation_id: str) -> None:
+        """After the Stop of a turn that had no subspace tools, start a new
+        turn, which has them. The send needs the route."""
+        if not self._tools_wake_pending or conversation_id != self.lock_session():
+            return
+        stopped = time.monotonic()
+        await anyio.sleep(AGY_TOOLS_WAKE_SECONDS)
+        if self._last_claim_at is not None and self._last_claim_at >= stopped:
+            return  # a turn runs: the wake waits for its Stop
+        route = self._route
+        if (
+            not self._tools_wake_pending
+            or route is None
+            or self._agy_pid is None
+            or conversation_id != self.lock_session()
+        ):
+            return
+        self._tools_wake_pending = False
+        reply = await _run_agentapi(
+            self._agy_pid,
+            ["send-message", conversation_id, AGY_TOOLS_WAKE_TEXT],
+            route,
+            AGY_AGENTAPI_TIMEOUT_SECONDS,
+        )
+        if reply is None:
+            _log("the send that starts a turn with the subspace tools failed")
 
     # ---- the claim of the PreInvocation hook ----------------------------- #
 
@@ -2407,7 +2453,8 @@ class AgyClient(DaemonClient):
         """One connection. The connect script: {route, address, token} in,
         {route, ok, detail} out. The PreInvocation hook: {claim,
         conversation_id, invocation_num} in, {claimed, count, content,
-        ask_connect, ask_new_turn} out, then {done} in if count > 0. A connection that ends before "done"
+        ask_connect, ask_new_turn} out, then {done} in if count > 0. The Stop
+        hook: {stop, conversation_id} in, nothing out. A connection that ends before "done"
         abandons the claim."""
         lines = BufferedByteReceiveStream(stream)
         request = await _read_ipc_line(lines, IPC_REQUEST_SECONDS)
@@ -2421,9 +2468,13 @@ class AgyClient(DaemonClient):
             reply = {"type": "route", "ok": ok, "detail": detail}
             await stream.send(json.dumps(reply).encode() + b"\n")
             return
+        if kind == "stop":
+            await self.tools_wake(str(request.get("conversation_id") or ""))
+            return
         if kind != "claim":
             return
         conversation_id = str(request.get("conversation_id") or "")
+        self._last_claim_at = time.monotonic()
         if self._claim_open:
             await stream.send(_agy_claimed_reply([], ask_connect=False))
             return
@@ -4294,9 +4345,13 @@ def _note_agy_tool_calls(client: AgyClient) -> None:
 
     async def with_root(request: CallToolRequest):
         meta = request.params.meta
-        root = (meta.model_extra or {}).get(AGY_ROOT_META) if meta else None
+        extra = (meta.model_extra or {}) if meta else {}
+        root = extra.get(AGY_ROOT_META)
+        conversation = extra.get(AGY_CONVERSATION_META)
         if isinstance(root, str) and root:
-            await client.note_tool_call(root)
+            await client.note_tool_call(
+                root, conversation if isinstance(conversation, str) else None
+            )
         return await handler(request)
 
     server.request_handlers[CallToolRequest] = with_root

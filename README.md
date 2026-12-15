@@ -75,8 +75,7 @@ agent use the subspace tools with no approval prompt, add this rule to
 
 agy starts the first turn of `agy -i <prompt>` before the relay has listed its
 tools, so that turn has no subspace tools. The plugin tells the agent to end
-the turn with a short `schedule` timer if it needs them; each later turn has
-them.
+that turn if it needs them, and then starts a new turn, which has them.
 
 ## Codex CLI plugin
 

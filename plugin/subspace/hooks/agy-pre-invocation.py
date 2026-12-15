@@ -54,10 +54,10 @@ def connect_request(plugin_root: Path) -> str:
 NEW_TURN_REQUEST = (
     "The subspace tools (MCP server subspace_subspace, for example register_agent "
     "and dm) can be missing from your tool list in this turn: agy started this "
-    "turn before they loaded. Each later turn has them. If you need a subspace "
-    "tool and it is not in your tool list, call `schedule` with DurationSeconds 1 "
-    "and a Prompt that says what to do next, then end this turn, and use the "
-    "subspace tools in the turn that the timer starts."
+    "turn before they loaded. If you need a subspace tool and it is not in your "
+    "tool list, do not search for it and do not set a timer. Do what you can "
+    "without it, then end this turn. When the turn ends, the subspace plugin "
+    "starts a new turn, which has the subspace tools."
 )
 
 

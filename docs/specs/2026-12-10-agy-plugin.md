@@ -126,7 +126,7 @@ plugin/subspace/
 ├── hooks/hooks.json                # Claude Code (unchanged)
 ├── .antigravity-plugin/plugin.json # agy manifest
 ├── mcp_config.json                 # agy: the relay, with SUBSPACE_HARNESS=agy
-├── hooks.json                      # agy: PreInvocation, PreToolUse
+├── hooks.json                      # agy: PreInvocation, Stop, PreToolUse
 ├── hooks/agy-*.py                  # agy hook scripts
 ├── bin/subspace-agy-connect        # gives the route to the relay
 ├── mcp/subspace-relay.py           # one relay; the harness picks the delivery
@@ -394,9 +394,15 @@ Gemini 4 Neon, 2026-12-15):
   the sign-in), and creates the conversation about 80 ms later. The relay
   answered `tools/list` some 0.3 s after its start, so the whole first turn had
   no subspace tools and no `call_mcp_tool`. A hook that waited for the
-  `tools/list` before the first model call did not change that. A later turn,
-  also one that a `schedule` timer starts, has the tools. The relay cannot
-  start in 80 ms, so the fix is in agy; until then the plugin works around it.
+  `tools/list` before the first model call did not change that. The relay
+  cannot start in 80 ms, so the fix is in agy; until then the plugin works
+  around it. When a later call gets the tools is not regular: in one test the
+  second model call of the first turn had them. A turn that a send starts in
+  the idle conversation (`agentapi send-message`, or a subagent's message) had
+  them each time. A turn that a `schedule` timer started had them in three
+  tests in a private tmux server, but not in two sessions that
+  `hyperspace launch` started (1 s and 2 s timers): there the agent never got
+  the tools until a DM came.
 - **Lazy tools.** agy gives the model an MCP tool directly only if the server
   sets `_meta["antigravity/alwaysLoad"]: true` on it in `tools/list` (it then
   shows as `mcp_subspace_subspace_<tool>`). Each other tool is only a name in
@@ -420,11 +426,20 @@ The plugin does this:
 - The relay notes the time of the first `tools/list`. At the first claim with
   `invocationNum` 0 for the session, if `tools/list` came less than 10 s
   before, or has not come, the reply has `ask_new_turn`. The hook then injects
-  a system message: the subspace tools can be missing in this turn; to use
-  one, call `schedule` with a 1 s timer and end the turn. The relay asks this
-  once in each process. A user who sends the first prompt within 10 s of the
-  start gets the message although the tools are there; it is phrased for that
-  case.
+  a system message: the subspace tools can be missing in this turn; if one is
+  needed, do the rest of the work and end the turn, and the plugin starts a new
+  turn. The relay asks this once in each process. A user who sends the first
+  prompt within 10 s of the start gets the message although the tools are
+  there; it is phrased for that case.
+- A `Stop` hook sends `stop` with the `conversationId` to the relay. If a
+  claim asked for a new turn, and no tool call of the main conversation has
+  come since (that call shows that it has the tools), the relay waits 2 s.
+  If no claim came in that time (no other turn started), it sends
+  `subspace: the subspace tools … are in your tool list from this turn on.
+  Continue with your task.` with `agentapi send-message`. That starts a turn,
+  which has the tools. The send needs the route, so the connect must come
+  first; the connect request comes in the same claim. The relay sends this
+  once.
 - The plugin does not approve its own tools. The user adds
   `mcp(subspace_subspace/*)` to `permissions.allow` in
   `~/.gemini/antigravity-cli/settings.json` (the README says so), as for
