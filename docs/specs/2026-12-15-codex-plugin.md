@@ -1,6 +1,6 @@
 # Codex CLI plugin
 
-Status: draft. Date: 2026-12-15.
+Status: checked; in implementation. Date: 2026-12-15.
 
 This spec uses the terms of the [identity spec](2026-10-10-identity.md), the
 [launcher wake spec](2026-10-28-launcher-wake.md) and the
@@ -166,14 +166,17 @@ the id that hooks get as `session_id`, that `codex resume <id>` and
   "${source}"}`. The call starts the relay if it is not running, and its
   `_meta.threadId` names the relay's thread. The relay registers that thread
   id if it is the `session` of the hook input.
-- **Subagents.** A subagent thread has its own thread id, and its hooks get
-  the root's `session_id`. If a relay's `_meta.threadId` is not the hook's
-  `session`, the relay is the relay of a subagent thread: it does not
-  register, and its tools act for the root session, as subagent calls do in
-  the agy relay.
-- **Tool calls.** The relay uses `_meta.threadId` of each call. If the relay
-  has no registered thread yet (the hooks are not trusted), the first tool
-  call registers it.
+- **Subagents.** A subagent thread has its own thread id and its own relay.
+  Its hooks get the root's `session_id`, and no `SessionStart` runs for it.
+  A model tool call of a subagent has `_meta.threadId` (the subagent thread)
+  and `_meta.sessionId` (the root thread); a hook call has only
+  `_meta.threadId`. If `_meta.threadId` is not the root id (the hook's
+  `session`, or `_meta.sessionId`), the relay is the relay of a subagent
+  thread: it does not register, pushes nothing, and its tools act for the
+  root session, as subagent calls do in the agy relay.
+- **Tool calls.** The relay uses `_meta.threadId` and `_meta.sessionId` of
+  each call. If the relay has no registered thread yet (the hooks are not
+  trusted), the first tool call of a root thread registers it.
 - **Register frame.** The relay sends `harness: "codex"` in `register`.
 
 ### Delivery
@@ -218,11 +221,14 @@ trivial, or with `--dangerously-bypass-hook-trust` runs its own embedded
 app-server, with no daemon socket. Its threads and their relays run in that
 process.
 
-A relay in an embedded server must not call `turn/start` through the daemon:
-the daemon would load the thread and run a turn while the embedded server
-also has the thread open, which gives two writers. So the relay pushes only if
-its parent process is the daemon, whose pid is in
-`$CODEX_HOME/app-server-daemon/daemon.pid`. Else it uses the fallback.
+A relay in an embedded server must not push through the daemon. `turn/start`
+on a thread that the daemon has not loaded fails with `thread not found` and
+loads nothing, so it cannot make two writers; but `thread/queue/add` and
+`thread/resume` would load the thread in the daemon. So the relay pushes only
+if the daemon is an ancestor of the relay process (the parent is `uv`, the
+daemon is the grandparent). The daemon's pid is the `pid` field of the JSON in
+`$CODEX_HOME/app-server-daemon/daemon.pid`. Else the relay uses the
+fallback.
 
 ### Fallback: claims
 
@@ -267,9 +273,16 @@ until the user reviews them again. Two ways out:
    each tool result when it has no registered thread, so the agent can ask the
    user to review the hooks.
 
-This spec takes the first way. The plugin can also set
-`"required": true` on the relay, if that makes the daemon start it with each
-thread (not checked).
+This spec takes the first way. The checks confirmed it: a user-level
+`mcp_tool` hook reaches the plugin's server by its name, and the hooks stayed
+trusted after a plugin upgrade that changed the version and the files. Codex
+keys the trust of a user-level hook by its position in the file
+(`<path>:session_start:0:1`), so the setup command appends its groups and
+never inserts them before the user's own hooks.
+
+The relay does not set `"required": true`. It makes the daemon start the
+relay with each thread load, but nothing tells that relay its thread id, and
+a required server that fails to start fails the thread.
 
 ### Tool approvals
 
@@ -291,6 +304,11 @@ The launcher wake works for Codex sessions with `harness: "codex"` in the
   The person can attach later with `codex resume <id>`.
 - `codex resume <id>` in a tmux window, as for Claude Code and agy.
 
+A `codex resume <id>` with no prompt loads the thread in the daemon, but runs
+no `SessionStart` and starts no relay. The relay starts with the first turn:
+a prompt of the person, or a `codex queue` turn of the launcher wake. Until
+then the session is offline for the server, and the wake rules apply.
+
 The launcher must not resume a thread that another app-server has loaded.
 
 ## Security
@@ -310,17 +328,21 @@ The launcher must not resume a thread that another app-server has loaded.
 - **Hooks in the user configuration.** The setup command adds only `mcp_tool`
   hooks, which run no shell command.
 
-## Checks before implementation
+## Check results
 
-| Check                                                             | Why                                   |
-| ----------------------------------------------------------------- | ------------------------------------- |
-| `_meta.threadId` and the hook `session_id` for a subagent call    | the subagent rule of "Identity"       |
-| A user-level `mcp_tool` hook calls a plugin's MCP server by name  | the first way of "Hook trust"         |
-| A user-level hook stays trusted after a plugin upgrade            | the first way of "Hook trust"         |
-| `"required": true` starts the relay with each thread              | a relay with no hook                  |
-| `turn/start` on a thread in an embedded server                    | the two-writer rule; the parent check |
-| `codex plugin marketplace add` with the existing marketplace file | the install                           |
-| `SessionStart` for `codex resume <id>` with no prompt             | when a person's resume registers      |
+Codex CLI 0.177.4, a probe plugin from a local marketplace in the layout of
+this repository, user-level hooks in `$CODEX_HOME/hooks.json`, one TUI in a
+private tmux server, 2026-12-15.
+
+| Check                                                             | Result                                                                                                                                                                                                           |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `_meta.threadId` and the hook `session_id` for a subagent call    | The subagent thread had its own server process. Its tool call had `_meta.threadId` = subagent thread and `_meta.sessionId` = root thread. Its `PostToolUse` hook had the root's `session_id`. No `SessionStart`. |
+| A user-level `mcp_tool` hook calls a plugin's MCP server by name  | Yes, with `"server": "probe"`, for `SessionStart`, `UserPromptSubmit` and `PostToolUse`.                                                                                                                         |
+| A user-level hook stays trusted after a plugin upgrade            | Yes. A new version with changed files: the hooks ran with no review. The trust entries have `trusted_hash` only, keyed by position.                                                                              |
+| `"required": true` starts the relay with each thread              | Yes, also at a resume with no prompt. But no thread id reaches it (not in `initialize`, not in the environment), and a failed required server fails the thread. Not used.                                        |
+| `turn/start` on a thread in an embedded server                    | The daemon answered `thread not found` and loaded nothing. In the embedded server, the relay's ancestor was the `codex --no-daemon` process, not the daemon.                                                     |
+| `codex plugin marketplace add` with the existing marketplace file | `codex plugin marketplace add wlritchi/subspace` read `.claude-plugin/marketplace.json` and listed `subspace@subspace`.                                                                                          |
+| `SessionStart` for `codex resume <id>` with no prompt             | None. The thread loaded in the daemon with no relay. A `codex queue --thread <id>` turn then ran `SessionStart` (`source: resume`) and started the relay, and the TUI showed the turn.                           |
 
 ## Tests
 
