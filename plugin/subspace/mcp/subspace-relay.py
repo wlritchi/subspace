@@ -2453,22 +2453,37 @@ _CODEX_CALL: contextvars.ContextVar[tuple[str | None, str | None]] = (
 )
 
 
+def _one_line(value: object) -> str:
+    """`value` as one line: a sender name or a channel must not start a line
+    of its own in the text."""
+    return " ".join(str(value).split())
+
+
 def codex_item_heading(item: dict) -> str:
     """The first line of one item. Codex gives a push to the model as a user
     message, so the line says that the item is not from the user."""
     meta = item.get("meta") or {}
-    kind = str(meta.get("kind") or "notification")
-    tags = ", ".join(t for t in (item.get("id"), "not from the user") if t)
+    kind = _one_line(meta.get("kind") or "notification")
+    tags = ", ".join(
+        t for t in (_one_line(item.get("id") or ""), "not from the user") if t
+    )
     if kind == "message":
-        sender = meta.get("from") or "an agent"
-        context = meta.get("context")
+        sender = _one_line(meta.get("from") or "") or "an agent"
+        context = _one_line(meta.get("context") or "")
         where = f" in {context}" if context else ""
         return f"subspace message from {sender}{where} ({tags}):"
     return f"subspace {kind.replace('_', ' ')} ({tags}):"
 
 
+def _quoted(content: str) -> str:
+    """`content` with each line quoted, so that no line of an item can look
+    like a heading of the relay."""
+    return "\n".join(f"> {line}" if line else ">" for line in content.splitlines())
+
+
 def codex_message_text(items: list[dict]) -> str:
-    """The text of one push or claim: a first line, then a block for each item."""
+    """The text of one push or claim: a first line, then a block for each item:
+    its heading, and its quoted content."""
     count = len(items)
     noun = "item" if count == 1 else "items"
     lead = (
@@ -2476,7 +2491,8 @@ def codex_message_text(items: list[dict]) -> str:
         "(agent messages, PR events, callbacks), not from the user."
     )
     blocks = [
-        f"{codex_item_heading(item)}\n{item.get('content', '')}" for item in items
+        f"{codex_item_heading(item)}\n{_quoted(str(item.get('content', '')))}"
+        for item in items
     ]
     return "\n\n".join([lead, *blocks])
 
@@ -2686,15 +2702,6 @@ class CodexClient(DaemonClient):
             return
         self._park(await self._send(pending))
 
-    def _park(self, items: list[dict]) -> None:
-        """Keep `items` unacked for a claim, a later push, or catch_up."""
-        for item in items:
-            if item.get("id"):
-                self._buffer[item["id"]] = {
-                    "content": item.get("content", ""),
-                    "meta": item.get("meta") or {},
-                }
-
     def _is_claimed(self, notification_id) -> bool:
         """Also true for an item that waits in the buffer or that a push has:
         the server sends it again after a reconnect."""
@@ -2717,7 +2724,7 @@ class CodexClient(DaemonClient):
             or session_id != self._thread
         ):
             return items
-        chunks = _agy_chunks(items, CODEX_SEND_MAX_CHARS)
+        chunks = _chunk_items(items, CODEX_SEND_MAX_CHARS)
         ids = {item["id"] for item in items if item.get("id")}
         self._sending.update(ids)
         try:

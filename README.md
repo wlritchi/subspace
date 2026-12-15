@@ -14,8 +14,8 @@ credentials.
 - `protocol/` — the `subspace-protocol` package: the wire protocol as typed
   definitions, for the server and its clients ([protocol/README.md](protocol/README.md))
 - `plugin/subspace/` — the Claude Code plugin, which is also the Antigravity CLI
-  (agy) plugin: the stdio MCP relay (`mcp/`), its hooks, and the modules they
-  import (`lib/`). `.claude-plugin/marketplace.json`
+  (agy) plugin and the Codex CLI plugin: the stdio MCP relay (`mcp/`), its
+  hooks, and the modules they import (`lib/`). `.claude-plugin/marketplace.json`
   makes this repository a plugin marketplace.
 - `scripts/` — one-off maintenance scripts
 - `tests/` — unit tests (`tests/relay/` for the plugin)
@@ -64,9 +64,47 @@ remote server, write the configuration files (see
 [Remote server](#remote-server)). agy has no plugin options, so the files keep
 the credential out of agy's environment.
 
+## Codex CLI plugin
+
+The same directory is also a plugin for the Codex CLI
+([spec](docs/specs/2026-12-15-codex-plugin.md)):
+
+```bash
+codex plugin marketplace add wlritchi/subspace
+codex plugin add subspace@subspace
+python3 ~/.codex/plugins/cache/subspace/subspace/*/bin/subspace-codex-setup
+```
+
+The setup command adds three hooks to `~/.codex/hooks.json` (or
+`$CODEX_HOME/hooks.json`). They only call the relay's tools, and run no shell
+command. At its next start, Codex asks you to review them: trust them. The
+plugin itself has no hooks, because Codex asks for a new review of a plugin's
+hooks at each change of the plugin; the trust of these hooks stays. The
+`SessionStart` hook starts the relay of each session and registers it. Without
+the hooks, a session's relay starts only when the agent calls a subspace tool.
+
+Messages, PR updates and callbacks reach the agent on their own, while the
+session is idle and during a turn. Codex shows each one as a prompt that starts
+with `subspace delivery:`. A session that runs its own app-server
+(`codex --no-daemon`) gets them at its next model call instead. To let the
+agent use the subspace tools with no approval prompt, add this to
+`~/.codex/config.toml`:
+
+```toml
+[plugins."subspace@subspace".mcp_servers.subspace]
+default_tools_approval_mode = "approve"
+```
+
+The relay runs in the Codex app-server daemon, with the daemon's environment.
+For a remote server, write the configuration files (see
+[Remote server](#remote-server)): `SUBSPACE_WS_URL` and `SUBSPACE_TOKEN` work
+only if they were set when the daemon started. To update the plugin, run
+`codex plugin marketplace upgrade`. To remove the hooks, run the setup command
+with `--remove`.
+
 ## Remote server
 
-The relays of both plugins read two files
+The relays of all plugins read two files
 ([spec](docs/specs/2026-12-11-relay-config-files.md)):
 
 ```bash

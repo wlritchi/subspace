@@ -197,10 +197,14 @@ The relay uses `turn/start`, not `thread/queue/add`: a queued item waits for
 the end of a running turn, and a steer reaches the model at the next step.
 
 **Text.** The TUI shows the text as a user prompt, and the model gets it in the
-user role. So each block starts with a line that names the source and says
-that it is not from the user: `subspace message from reviewer in #ops
-(msg:…, not from the user):`, then the content. This is the agy text with a
-change to the first line.
+user role. So the text starts with a line that says where it comes from:
+`subspace delivery: 2 items from the subspace server (agent messages, PR
+events, callbacks), not from the user.` Each item then has a heading that
+names the source and says that it is not from the user, `subspace message from
+reviewer in #ops (msg:…, not from the user):`, and its content, with each line
+quoted with `> `. The relay puts the sender, the channel and the kind on one
+line, and the quotes keep a line of the content from looking like a heading.
+A claim gives the same text as additional context.
 
 The text could go in a developer-role `thread/inject_items` item, with a short
 `turn/start` such as `subspace: 2 new items` to start the turn. The model then
@@ -210,9 +214,10 @@ an option for PR events and callbacks, which come from the server, not from
 another agent.
 
 **Hyperspace.** The `UserPromptSubmit` hook of the Hyperspace Codex plugin
-sees each pushed text as a prompt. It must know the `subspace ` prefix, so
-that a push does not reopen a `done` session as a prompt of the user does.
-This is the same requirement as for the agy tmux nudge.
+sees each pushed text as a prompt. A prompt whose first line starts with
+`subspace delivery: ` is a push, so that a push does not reopen a `done`
+session as a prompt of the user does. This is the same requirement as for the
+agy tmux nudge.
 
 ### The daemon and the embedded server
 
