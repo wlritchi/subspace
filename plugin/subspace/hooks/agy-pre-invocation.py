@@ -151,8 +151,8 @@ def main() -> None:
         and agy_state.make_private_dir(Path(data_dir))
     ):
         socket_path = agy_state.relay_socket(Path(data_dir), agy_pid)
-        # An unknown age is not a start: else each model call could wait for a
-        # socket that never comes.
+        # If the age is not known, do not treat agy as starting. Otherwise each
+        # model call could wait for a socket that never appears.
         age = agy_state.process_age(agy_pid)
         starting = age is not None and age < RELAY_START_SECONDS
         if socket_path.exists() or starting:

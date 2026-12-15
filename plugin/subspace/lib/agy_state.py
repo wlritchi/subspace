@@ -9,9 +9,9 @@ the TUI. Each agy process holds an flock on
 that it has open, so the relay finds that conversation from the locks.
 
 On Linux the data comes from /proc. With no /proc (macOS), it comes from `ps`,
-`lsof`, fcntl(F_GETLK) and libproc. macOS cannot tell which process holds an
-flock, so there the relay uses the presence files that the agy process has
-open and that have a lock.
+`lsof`, fcntl(F_GETLK) and libproc. macOS does not say which process holds an
+flock. So on macOS, a presence file counts if the agy process has it open and
+a lock exists on it.
 
 Each function takes the /proc root, and the command runner for macOS, as
 arguments, so that the tests can give fixture files and command output.
@@ -42,10 +42,8 @@ COMMAND_SECONDS = 5.0
 # PROC_PIDPATHINFO_MAXSIZE in <libproc.h>.
 _PIDPATH_MAX = 4096
 
-# Returns the output of a command, or None if it failed.
 Runner = Callable[[list[str]], "str | None"]
-# Returns the pid that holds a lock on a file, -1 for a lock whose owner is not
-# known, or None for no lock.
+# A pid, -1 if the owner of the lock is not known, or None if there is no lock.
 LockProbe = Callable[[Path], "int | None"]
 
 
@@ -225,7 +223,7 @@ def lock_holder(path: Path, platform: str = sys.platform) -> int | None:
     """The owner of a lock on `path` that stops a write lock: a pid, or -1 if
     the system does not say. None if there is no lock or the check failed.
 
-    fcntl(F_GETLK) only asks. It takes no lock, so it cannot stop agy from
+    fcntl(F_GETLK) only reads the lock state. It takes no lock, so it cannot stop agy from
     taking one. On macOS it also sees flock locks, and gives -1 as the owner
     when the owner is not clear. On Linux it sees only POSIX locks."""
     layout = _FLOCK_LAYOUTS.get(platform)

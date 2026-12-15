@@ -298,8 +298,9 @@ def test_locked_conversation_with_lsof_and_a_lock(tmp_path):
         return owners[path.stem]
 
     no_proc = tmp_path / "no-proc"
-    # Open with a lock of unknown owner: CONV. Open with no lock, or with a
-    # lock of another process: no. A lock that the process has not open: no.
+    # A file counts if the process has it open and the lock owner is not
+    # known. It does not count if it has no lock, if another process holds
+    # the lock, or if the process does not have it open.
     assert agy_state.locked_conversations(AGY_PID, presence, no_proc, run, probe) == [
         CONV
     ]
@@ -1208,7 +1209,7 @@ def test_pre_invocation_hook_with_an_unknown_agy_age_does_not_wait_long(
 
     monkeypatch.setattr(pre_invocation, "claim", fake_claim)
     pre_invocation.main()
-    assert waits == []  # no socket: no wait
+    assert waits == []
     assert capsys.readouterr().out.strip() == "{}"
     agy_state.relay_socket(tmp_path, os.getppid()).touch()
     monkeypatch.setattr("sys.stdin", _stdin({"conversationId": CONV}))

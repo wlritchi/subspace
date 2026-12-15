@@ -461,13 +461,13 @@ sources. The design is the same; only the source of each fact changes.
 | Its listening ports       | `/proc/<pid>/fd`, `/proc/<pid>/net/tcp*` | `lsof -a -p <pid> -iTCP -sTCP:LISTEN -F n`                          |
 | Its presence lock         | `/proc/locks`, by inode                  | open files from `lsof -p <pid> -F i`, and `fcntl(F_GETLK)`          |
 
-**The presence lock.** macOS cannot tell which process holds an flock:
+**The presence lock.** macOS does not say which process holds an flock:
 `F_GETLK` sees an flock, but gives -1 as its owner. So a presence file counts
 for the agy process if both are true:
 
 1. The agy process has the file open (`lsof`, matched by inode).
 2. `F_GETLK` finds a lock on the file whose owner is -1 or the agy process.
-   `F_GETLK` only asks, so it cannot stop agy from taking the lock.
+   `F_GETLK` only reads the lock state, so it cannot stop agy from taking the lock.
 
 A second agy process can open a conversation that another process has open.
 agy 1.5.30 on Linux then shows "Conversation already open", does not take the
@@ -486,12 +486,11 @@ not known, it connects only to a socket that exists, with the short wait.
 each send), and each model call runs one `ps` in the hook. These run in a
 subprocess with a 5 s timeout.
 
-**Not tested on a Mac.** The macOS code was written and unit-tested on Linux,
-with fake `ps` and `lsof` output and a fake `fcntl`. The `lsof` parsing was
-also checked against a real `lsof` on Linux. Not verified: the name of the agy
-command in `ps` on macOS, the presence lock and its flock on macOS, the
-`F_GETLK` result for an flock on macOS, `proc_pidpath`, and the Unix socket
-from agy's terminal sandbox on macOS.
+**Not tested on a Mac.** The macOS code is unit-tested on Linux, with fake
+`ps` and `lsof` output and a fake `fcntl`. Not verified on a Mac: the name of
+the agy command in `ps`, the presence lock and its flock, the `F_GETLK` result
+for an flock, `proc_pidpath`, and the Unix socket from agy's terminal
+sandbox.
 
 ## Fallbacks
 
