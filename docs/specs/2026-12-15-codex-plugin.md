@@ -238,6 +238,23 @@ daemon is the grandparent). The daemon's pid is the `pid` field of the JSON in
 `$CODEX_HOME/app-server-daemon/daemon.pid`. Else the relay uses the
 fallback.
 
+A pid file can outlive its daemon, and the pid can then belong to a different
+process. So the relay compares the start time in the file with the start time
+of the process that has the pid now:
+
+- On Linux, the relay reads the parent pids and the start time from `/proc`.
+  It compares `processIdentity.startTicks` with field 22 of
+  `/proc/<pid>/stat`.
+- With no `/proc` (macOS), the relay gets the parent pids from
+  `ps -A -o pid= -o ppid=`. It compares `processStartTime` with
+  `ps -p <pid> -o lstart=`. Codex writes `processStartTime` with this `ps`
+  column on all Unix platforms. Its resolution is one second, and its format
+  follows the locale. The relay gets `LANG`, `LC_ALL` and `TZ` from the
+  daemon, so the texts are equal. If another locale variable changes the
+  format, the check fails and the relay uses the fallback. The macOS
+  `processIdentity` (`uniqueId`, `startSeconds`) needs `proc_pidinfo`, which
+  the standard library does not have.
+
 ### Fallback: claims
 
 With no push (an embedded server, or three failed sends in a row), the relay
@@ -364,7 +381,8 @@ private tmux server, 2026-12-15.
 
 ## Tests
 
-- Unit: the parent check, from fixture `/proc` files and a daemon pid file.
+- Unit: the parent check, from fixture `/proc` files or a fake `ps`, and a
+  daemon pid file.
 - Unit: the `codex_session_start` rules: a root thread registers, a subagent
   thread does not.
 - Unit: `turn/start` success acks; failures retry and then hold for a claim.

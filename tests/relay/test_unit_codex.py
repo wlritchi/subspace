@@ -26,6 +26,7 @@ RELAY = PLUGIN / "mcp" / "subspace-relay.py"
 ROOT = "01a2787d-b421-73e1-bb8c-d10d2c95643a"
 SUB = "01a2787e-ae64-7600-8692-437ba518fd1e"
 DAEMON_PID = 967249
+START_TIME = "Mon Dec 14 14:30:30 2026"
 
 
 def _load(name: str, path: Path):
@@ -65,20 +66,56 @@ def _pid_file(home: Path, content: str) -> None:
 
 
 def _daemon_json(pid: int, ticks: int | None = 9546551) -> str:
-    data: dict = {"pid": pid, "processStartTime": "Mon Dec 14 14:30:30 2026"}
+    data: dict = {"pid": pid, "processStartTime": START_TIME}
     if ticks is not None:
         data["processIdentity"] = {"bootId": "b", "startTicks": ticks}
     return json.dumps(data)
 
 
+def _macos_daemon_json(pid: int, start_time: str = START_TIME) -> str:
+    # What Codex writes on macOS: no startTicks, a native identity that the
+    # relay does not read.
+    return json.dumps(
+        {
+            "pid": pid,
+            "processStartTime": start_time,
+            "processIdentity": {
+                "bootId": "b",
+                "uniqueId": 12345,
+                "startSeconds": 1797258630,
+                "startMicroseconds": 52000,
+            },
+        }
+    )
+
+
+def _fake_ps(parents: dict[int, int], start_times: dict[int, str]):
+    """A `ps` runner for a system with no /proc, as on macOS. Records the calls."""
+    calls: list[list[str]] = []
+
+    def run(args: list[str]) -> str | None:
+        calls.append(args)
+        if args == ["-A", "-o", "pid=", "-o", "ppid="]:
+            return "".join(f"{pid:>6} {ppid:>6}\n" for pid, ppid in parents.items())
+        if args[0] == "-p" and args[2:] == ["-o", "lstart="]:
+            start = start_times.get(int(args[1]))
+            return None if start is None else f"{start}\n"
+        raise AssertionError(f"unexpected ps call: {args}")
+
+    run.calls = calls
+    return run
+
+
 def test_read_daemon_pid_forms(tmp_path):
     assert codex_daemon.read_daemon_pid(tmp_path) is None
     _pid_file(tmp_path, _daemon_json(DAEMON_PID))
-    assert codex_daemon.read_daemon_pid(tmp_path) == (DAEMON_PID, 9546551)
+    assert codex_daemon.read_daemon_pid(tmp_path) == (DAEMON_PID, 9546551, START_TIME)
     _pid_file(tmp_path, _daemon_json(DAEMON_PID, ticks=None))
-    assert codex_daemon.read_daemon_pid(tmp_path) == (DAEMON_PID, None)
+    assert codex_daemon.read_daemon_pid(tmp_path) == (DAEMON_PID, None, START_TIME)
+    _pid_file(tmp_path, json.dumps({"pid": DAEMON_PID, "processStartTime": " "}))
+    assert codex_daemon.read_daemon_pid(tmp_path) == (DAEMON_PID, None, None)
     _pid_file(tmp_path, "4242\n")
-    assert codex_daemon.read_daemon_pid(tmp_path) == (4242, None)
+    assert codex_daemon.read_daemon_pid(tmp_path) == (4242, None, None)
     for junk in ("", "{", '{"pid": "x"}', '{"pid": 1}', "true", "[]"):
         _pid_file(tmp_path, junk)
         assert codex_daemon.read_daemon_pid(tmp_path) is None
@@ -116,6 +153,66 @@ def test_no_pid_file_is_not_under_the_daemon(tmp_path):
     proc = tmp_path / "proc"
     _proc_entry(proc, 5000, 1)
     assert not codex_daemon.is_under_daemon(5000, tmp_path, proc)
+
+
+def test_linux_does_not_run_ps(tmp_path):
+    proc = tmp_path / "proc"
+    _proc_entry(proc, DAEMON_PID, 1, start_ticks=9546551)
+    _proc_entry(proc, 5001, DAEMON_PID)
+    _pid_file(tmp_path, _daemon_json(DAEMON_PID))
+    ps = _fake_ps({}, {})
+    assert codex_daemon.is_under_daemon(5001, tmp_path, proc, ps)
+    assert ps.calls == []
+
+
+def test_relay_under_the_daemon_without_proc(tmp_path):
+    ps = _fake_ps(
+        {DAEMON_PID: 1, 5000: DAEMON_PID, 5001: 5000}, {DAEMON_PID: START_TIME}
+    )
+    _pid_file(tmp_path, _macos_daemon_json(DAEMON_PID))
+    assert codex_daemon.is_under_daemon(5001, tmp_path, tmp_path / "no-proc", ps)
+
+
+def test_relay_in_an_embedded_server_without_proc(tmp_path):
+    ps = _fake_ps(
+        {DAEMON_PID: 1, 4000: 1, 5000: 4000, 5001: 5000}, {DAEMON_PID: START_TIME}
+    )
+    _pid_file(tmp_path, _macos_daemon_json(DAEMON_PID))
+    assert not codex_daemon.is_under_daemon(5001, tmp_path, tmp_path / "no-proc", ps)
+
+
+def test_stale_pid_file_without_proc(tmp_path):
+    # The pid now belongs to another process, which started at another time.
+    ps = _fake_ps(
+        {DAEMON_PID: 1, 5000: DAEMON_PID, 5001: 5000},
+        {DAEMON_PID: "Tue Dec 15 09:12:01 2026"},
+    )
+    _pid_file(tmp_path, _macos_daemon_json(DAEMON_PID))
+    assert not codex_daemon.is_under_daemon(5001, tmp_path, tmp_path / "no-proc", ps)
+    # No process has the pid.
+    ps = _fake_ps({5000: 1, 5001: 5000}, {})
+    assert not codex_daemon.is_under_daemon(5001, tmp_path, tmp_path / "no-proc", ps)
+
+
+def test_failed_ps_is_not_under_the_daemon(tmp_path):
+    _pid_file(tmp_path, _macos_daemon_json(DAEMON_PID))
+    assert not codex_daemon.is_under_daemon(
+        5001, tmp_path, tmp_path / "no-proc", lambda args: None
+    )
+
+
+def test_real_ps_finds_an_ancestor(tmp_path):
+    # This process's parent stands in for the daemon, with the real `ps`.
+    if shutil.which("ps") is None:
+        pytest.skip("no ps")
+    parent = os.getppid()
+    start = codex_daemon._run_ps(["-p", str(parent), "-o", "lstart="])
+    assert start is not None
+    _pid_file(tmp_path, _macos_daemon_json(parent, start.strip()))
+    no_proc = tmp_path / "no-proc"
+    assert codex_daemon.is_under_daemon(os.getpid(), tmp_path, no_proc)
+    _pid_file(tmp_path, _macos_daemon_json(parent, "Thu Jan  1 00:00:00 1970"))
+    assert not codex_daemon.is_under_daemon(os.getpid(), tmp_path, no_proc)
 
 
 def test_codex_home_and_socket(tmp_path):

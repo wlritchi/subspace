@@ -8,10 +8,15 @@ The design is docs/specs/2026-12-15-codex-plugin.md in the subspace repo.
 stdlib only, so the setup command runs with a plain python3.
 """
 
+from __future__ import annotations
+
 import json
 import os
+import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 # The name of the relay's MCP server in codex-mcp.json. The hooks name it.
 SERVER_NAME = "subspace"
@@ -42,10 +47,20 @@ def daemon_pid_file(home: Path) -> Path:
     return home / "app-server-daemon" / "daemon.pid"
 
 
-def read_daemon_pid(home: Path) -> tuple[int, int | None] | None:
-    """The daemon's (pid, start ticks), from its pid file. The file is JSON
-    with "pid" and "processIdentity.startTicks"; a bare number also counts.
-    None if the file is missing or not valid."""
+class DaemonRecord(NamedTuple):
+    """The daemon's pid file. `start_ticks` is the start time that Codex
+    writes on Linux (field 22 of /proc/<pid>/stat). `start_time` is the
+    output of `ps -o lstart=`, which Codex writes on every Unix platform."""
+
+    pid: int
+    start_ticks: int | None
+    start_time: str | None
+
+
+def read_daemon_pid(home: Path) -> DaemonRecord | None:
+    """The daemon's pid file. The file is JSON with "pid",
+    "processStartTime" and "processIdentity.startTicks"; a bare number also
+    counts. None if the file is missing or not valid."""
     try:
         raw = daemon_pid_file(home).read_text()
     except OSError:
@@ -55,7 +70,7 @@ def read_daemon_pid(home: Path) -> tuple[int, int | None] | None:
     except ValueError:
         return None
     if isinstance(data, int) and not isinstance(data, bool):
-        return (data, None) if data > 1 else None
+        return DaemonRecord(data, None, None) if data > 1 else None
     if not isinstance(data, dict):
         return None
     pid = data.get("pid")
@@ -65,7 +80,10 @@ def read_daemon_pid(home: Path) -> tuple[int, int | None] | None:
     ticks = identity.get("startTicks") if isinstance(identity, dict) else None
     if not isinstance(ticks, int) or isinstance(ticks, bool):
         ticks = None
-    return pid, ticks
+    start_time = data.get("processStartTime")
+    if not isinstance(start_time, str) or not start_time.strip():
+        start_time = None
+    return DaemonRecord(pid, ticks, start_time)
 
 
 def _stat_fields(pid: int, proc: Path) -> list[str] | None:
@@ -83,30 +101,94 @@ def _stat_fields(pid: int, proc: Path) -> list[str] | None:
     return fields if len(fields) >= 20 else None
 
 
-def is_under_daemon(pid: int, home: Path, proc: Path = Path("/proc")) -> bool:
+def _run_ps(args: list[str]) -> str | None:
+    """The output of `ps` with `args`, or None if it fails."""
+    try:
+        result = subprocess.run(
+            ["ps", *args], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+PsRunner = Callable[[list[str]], "str | None"]
+# Returns the parent pid of a pid, or None if the process is unknown.
+ParentLookup = Callable[[int], "int | None"]
+
+
+def _proc_parents(daemon: DaemonRecord, proc: Path) -> ParentLookup | None:
+    """The parent lookup from /proc, or None if the pid file is stale."""
+    if daemon.start_ticks is not None:
+        fields = _stat_fields(daemon.pid, proc)
+        if fields is None or fields[19] != str(daemon.start_ticks):
+            return None
+
+    def parent(pid: int) -> int | None:
+        fields = _stat_fields(pid, proc)
+        if fields is None:
+            return None
+        try:
+            return int(fields[1])
+        except ValueError:
+            return None
+
+    return parent
+
+
+def _ps_parents(daemon: DaemonRecord, ps: PsRunner) -> ParentLookup | None:
+    """The parent lookup from `ps`, for a system with no /proc (macOS), or
+    None if the pid file is stale or `ps` fails. Codex writes the start time
+    with the same `ps` column, so the two texts are equal for the daemon
+    process. The relay gets LANG, LC_ALL and TZ from the daemon; if another
+    locale variable changes the format, the check fails and the relay does
+    not push."""
+    if daemon.start_time is not None:
+        current = ps(["-p", str(daemon.pid), "-o", "lstart="])
+        if current is None or current.strip() != daemon.start_time.strip():
+            return None
+    table = ps(["-A", "-o", "pid=", "-o", "ppid="])
+    if table is None:
+        return None
+    parents: dict[int, int] = {}
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        try:
+            parents[int(fields[0])] = int(fields[1])
+        except ValueError:
+            continue
+    return parents.get
+
+
+def is_under_daemon(
+    pid: int,
+    home: Path,
+    proc: Path = Path("/proc"),
+    ps: PsRunner = _run_ps,
+) -> bool:
     """True if the daemon of `home` is an ancestor of `pid`. A relay in an
     embedded app-server (`codex --no-daemon`) has the TUI process as its
     ancestor instead. A start time in the pid file that does not match the
     process with that pid means a stale file: a recycled pid is not the
-    daemon."""
+    daemon. The process data comes from `proc` if it exists, else from
+    `ps`."""
     daemon = read_daemon_pid(home)
     if daemon is None:
         return False
-    daemon_pid, daemon_ticks = daemon
-    if daemon_ticks is not None:
-        fields = _stat_fields(daemon_pid, proc)
-        if fields is None or fields[19] != str(daemon_ticks):
-            return False
+    if proc.is_dir():
+        parent_of = _proc_parents(daemon, proc)
+    else:
+        parent_of = _ps_parents(daemon, ps)
+    if parent_of is None:
+        return False
     current = pid
     for _ in range(_MAX_ANCESTOR_DEPTH):
-        fields = _stat_fields(current, proc)
-        if fields is None:
+        parent = parent_of(current)
+        if parent is None:
             return False
-        try:
-            parent = int(fields[1])
-        except ValueError:
-            return False
-        if parent == daemon_pid:
+        if parent == daemon.pid:
             return True
         if parent <= 1:
             return False
