@@ -212,7 +212,9 @@ def test_codex_manifests():
     assert manifest["name"] == "subspace"
     assert manifest["mcpServers"] == "./codex-mcp.json"
     # No plugin hooks: Codex would make them untrusted at each plugin change.
-    assert "hooks" not in manifest
+    # An empty inline object, because with no "hooks" key Codex reads the
+    # Claude Code hooks/hooks.json.
+    assert manifest["hooks"] == {"hooks": {}}
     config = json.loads((PLUGIN / "codex-mcp.json").read_text())
     server = config["mcpServers"][codex_daemon.SERVER_NAME]
     assert server["env"] == {"SUBSPACE_HARNESS": "codex"}
@@ -409,6 +411,22 @@ def test_a_success_ends_the_pause(relay, monkeypatch):
     assert client._buffer == {}
 
 
+def test_claim_takes_nothing_while_pushes_work(relay, monkeypatch):
+    # A resume: the server's items wait in the debounce buffer when the first
+    # prompt's hook claims. The push must take them: it acks at once.
+    client, acked, turn_start = _codex_client(relay, monkeypatch)
+    monkeypatch.setenv("NOTIFICATIONS_DEBOUNCE_SECONDS", "2")
+
+    async def scenario():
+        await client._dispatch_notify("p1", "check failed", {"kind": "pr_check"})
+        assert await client.hook_claim(ROOT, ROOT, "UserPromptSubmit") == ""
+        await client._flush_debounce()
+
+    anyio.run(scenario)
+    assert len(turn_start.calls) == 1
+    assert acked == ["p1"]
+
+
 def test_embedded_server_keeps_items_for_the_claim(relay, monkeypatch):
     client, acked, turn_start = _codex_client(relay, monkeypatch, socket=False)
 
@@ -500,6 +518,11 @@ def test_message_text_says_it_is_not_from_the_user(relay):
     )
     assert "subspace message from reviewer in #ops (msg:7, not from the user):" in lines
     assert "subspace pr check (n1, not from the user):" in lines
+    dm = _message("msg:dm:a,b:0", "hi")
+    dm["meta"]["context"] = "dm:session:a@default,session:b@default"
+    assert relay.codex_item_heading(dm) == (
+        "subspace message from reviewer in a DM (msg:dm:a,b:0, not from the user):"
+    )
 
 
 def test_message_text_quotes_the_content(relay):

@@ -1,6 +1,6 @@
 # Codex CLI plugin
 
-Status: checked; in implementation. Date: 2026-12-15.
+Status: implemented. Date: 2026-12-15.
 
 This spec uses the terms of the [identity spec](2026-10-10-identity.md), the
 [launcher wake spec](2026-10-28-launcher-wake.md) and the
@@ -123,13 +123,15 @@ plugin/subspace/
 ├── .antigravity-plugin/plugin.json # agy (unchanged)
 ├── .codex-plugin/plugin.json       # Codex manifest
 ├── codex-mcp.json                  # Codex: the relay, with SUBSPACE_HARNESS=codex
-├── codex-hooks.json                # Codex: mcp_tool hooks
+├── bin/subspace-codex-setup        # Codex: adds the user-level hooks
 ├── mcp/subspace-relay.py           # one relay; the harness picks the delivery
 └── lib/                            # shared; new: codex_daemon.py
 ```
 
 `.codex-plugin/plugin.json` names `"mcpServers": "./codex-mcp.json"` and
-`"hooks": "./codex-hooks.json"`. `codex-mcp.json` runs the relay with
+`"hooks": {"hooks": {}}`. The plugin has no hooks (see "Hook trust"), but the
+empty object is necessary: with no `hooks` key, Codex reads the Claude Code
+`hooks/hooks.json`. `codex-mcp.json` runs the relay with
 `"command": "uv"`, `"args": ["run", "-qs", "mcp/subspace-relay.py"]` and
 `"cwd": "."`, sets `SUBSPACE_HARNESS=codex` in `env`, and forwards
 `CODEX_HOME`, `XDG_CONFIG_HOME`, `SUBSPACE_WS_URL`, `SUBSPACE_TOKEN` and
@@ -145,6 +147,7 @@ Install:
 ```bash
 codex plugin marketplace add wlritchi/subspace
 codex plugin add subspace@subspace
+python3 ~/.codex/plugins/cache/subspace/subspace/*/bin/subspace-codex-setup
 ```
 
 Codex reads `.claude-plugin/marketplace.json`, so the repository needs no
@@ -237,12 +240,18 @@ fallback.
 
 ### Fallback: claims
 
-With no push (an embedded server, or failed sends), the relay holds the items
-for a claim, as the agy relay does. `UserPromptSubmit` and `PostToolUse`
-`mcp_tool` hooks call the relay's `codex_claim` tool. The relay returns the
-held items as `additionalContext` (at most 10,000 tokens for an `mcp_tool`
-hook) and acks them at the next hook call of the same thread, which shows that
-the model call ran. `catch_up` works in all modes.
+With no push (an embedded server, or three failed sends in a row), the relay
+holds the items for a claim, as the agy relay does. `UserPromptSubmit` and
+`PostToolUse` `mcp_tool` hooks call the relay's `codex_claim` tool. The relay
+returns the held items as `additionalContext` (at most about 30,000
+characters, below the limit of 10,000 tokens for an `mcp_tool` hook) and acks
+them at the next hook call or model tool call of the same thread, which shows
+that the model call ran. `catch_up` works in all modes.
+
+While pushes work, a claim takes nothing. At a resume, the server's items can
+wait in the debounce buffer when the first prompt's hook claims. A claim of
+them would ack only at a later call, which may not come before the turn ends;
+the push acks at once.
 
 ### Hold, ack and replay
 
@@ -253,6 +262,10 @@ The server does not change.
   and the server sends it the unacked items. It pushes them at once: a resume
   that starts with a prompt (the launcher's) gets them as a steer of that
   first turn; a resume with no prompt gets them as a new turn.
+- **Headless wake.** A thread that `codex queue --resume` loaded stays loaded
+  in the daemon, with its relay, until a TUI attaches and leaves it: no client
+  leaves, so the unload timer does not start. Later items are pushed into it
+  as headless turns.
 - **Thread unload.** When the daemon unloads the thread, it stops the relay,
   and the connection closes. Items stay unacked in the server. After the
   grace time, the wake rules apply.
@@ -359,6 +372,26 @@ private tmux server, 2026-12-15.
   items.
 - Manual, Codex in tmux: idle delivery, delivery during a turn, `/new`, a quit
   and a `codex queue --resume` wake, an embedded server (`--no-daemon`).
+
+## Manual test results
+
+Codex CLI 0.177.4, the plugin from a local marketplace copy of this branch,
+the hooks from the setup command, one TUI in a private tmux server, the
+deployed server, 2026-12-15.
+
+| Test                                      | Result                                                                                                                                                        |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Idle delivery                             | A DM showed in the TUI as a `subspace delivery:` prompt, and the model answered. The server counted it delivered.                                             |
+| Delivery during a turn                    | A DM sent during a `sleep 40` tool step reached the model in the same turn.                                                                                   |
+| `/new`                                    | The new thread started a new relay, which registered it; a DM to it arrived.                                                                                  |
+| Quit, then `codex queue --resume` wake    | A DM sent while the thread was unloaded stayed pending. The wake started a relay, which steered the DM into the wake's turn 2 s later and acked it.           |
+| Embedded server (`codex --no-daemon`)     | The relay found no daemon ancestor and pushed nothing; the DM stayed pending. The next prompt's claim gave it to the model, and the prompt after it acked it. |
+| `default_tools_approval_mode = "approve"` | `get_session_id` ran with no approval prompt.                                                                                                                 |
+
+The first run found two problems, which the implementation fixes: Codex read
+the Claude Code `hooks/hooks.json` (hence the empty `hooks` object), and a
+claim took the items of a resume from the push (hence no claims while pushes
+work).
 
 ## Spike results
 

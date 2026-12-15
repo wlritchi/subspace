@@ -4,5 +4,6 @@
   "author": {
     "name": "wlritchi"
   },
-  "mcpServers": "./codex-mcp.json"
+  "mcpServers": "./codex-mcp.json",
+  "hooks": { "hooks": {} }
 }

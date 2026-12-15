@@ -2470,7 +2470,10 @@ def codex_item_heading(item: dict) -> str:
     if kind == "message":
         sender = _one_line(meta.get("from") or "") or "an agent"
         context = _one_line(meta.get("context") or "")
-        where = f" in {context}" if context else ""
+        if context.startswith("dm:"):
+            where = " in a DM"  # the key lists the participants: long, no news
+        else:
+            where = f" in {context}" if context else ""
         return f"subspace message from {sender}{where} ({tags}):"
     return f"subspace {kind.replace('_', ' ')} ({tags}):"
 
@@ -2872,6 +2875,10 @@ class CodexClient(DaemonClient):
             return ""
         await self.confirm_claim()
         if self._registered_session != self._root:
+            return ""
+        if self.can_push and not self.paused:
+            # The push delivers, and acks at once. A claim acks only at a
+            # later call, which may not come before the turn ends.
             return ""
         items = self._take_for_claim(CODEX_CLAIM_MAX_CHARS)
         if not items:
