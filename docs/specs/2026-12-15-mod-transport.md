@@ -362,6 +362,13 @@ choices that replaced it.
   403 to any process that is not its Claude Code process or under it. On a
   platform without `SO_PEERCRED`, the private state directory is the only
   guard, as for the hook socket.
+- **Directory check.** The other way, the module must know that the socket is
+  the relay's. Under the temp dir the path is predictable, and another local
+  user could make the directory first and serve prompts from it. The relay
+  does not serve from such a directory, and the module does not poll until
+  `find <dir> -maxdepth 0 -type d -user <uid> -perm 700` prints the directory
+  (a real directory of this user, mode 0700). After that the check holds: in
+  a sticky temp dir no other user can replace it.
 - **Calls.** HTTP/1.1, one request for each connection, JSON bodies:
   - `GET /next?wait=<seconds>&session=<id>`: a long poll, at most 30 seconds.
     The reply is `{mode, session_id, batch}`, with `batch` null or
@@ -398,6 +405,9 @@ choices that replaced it.
 
   Message content already names the sender and the topic, so the tag has no
   heading for each item. Claude Code puts its own frame around the text.
+  The relay writes `<subspace` and `</subspace` in a body as `&lt;subspace`
+  and `&lt;/subspace` (any case), so that a message cannot close the block
+  and add text that seems to come from outside it.
 
 - `INSTRUCTIONS` names both routes (channel events, and prompts from the
   subspace plugin with a `<subspace>` block) and `catch_up` for when neither

@@ -11,6 +11,7 @@ type Setup = {
   surfaces?: string[];
   env?: Record<string, string>;
   submit?: (text: string) => object;
+  publicDir?: boolean;
 };
 
 const BATCH = {
@@ -38,6 +39,10 @@ function world(on: On, setup: Setup) {
   on("session.surfaces", () => ({ value: (setup.surfaces ?? ["terminal"]) as never }));
   on("process.run", (_, e) => {
     ran.push([...e.argv]);
+    if (e.argv[0] === "find") {
+      // find prints the dir only if it is private.
+      return { value: { ...RUN, stdout: setup.publicDir ? "" : `${e.argv[1]}\n` } };
+    }
     return { value: { ...RUN, stdout: "5151 1000\n" } };
   });
   on("prompt.submit", (_, e) => {
@@ -135,8 +140,28 @@ test("with no XDG_RUNTIME_DIR the socket is under TMPDIR, by uid", async ($, on)
   await $.session.start(START);
   await w.clock.settle();
 
-  expect(w.ran).toEqual([["sh", "-c", 'echo "$PPID $(id -u)"']]);
-  expect(w.calls[0]?.socketPath).toBe("/var/tmp/claude-notifications-1000/5151.mod.sock");
+  const dir = "/var/tmp/claude-notifications-1000";
+  expect(w.ran).toEqual([
+    ["sh", "-c", 'echo "$PPID $(id -u)"'],
+    ["find", dir, "-maxdepth", "0", "-type", "d", "-user", "1000", "-perm", "700"],
+  ]);
+  expect(w.calls[0]?.socketPath).toBe(`${dir}/5151.mod.sock`);
+});
+
+test("a state dir that is not private: no poll", async ($, on) => {
+  const w = world(on, {
+    replies: [{ mode: "mod", session_id: "sess-1", batch: BATCH }],
+    env: { TMPDIR: "/tmp" },
+    publicDir: true,
+  });
+  await $.session.start(START);
+  await w.clock.settle();
+  await w.clock.advance(60_000);
+
+  expect(w.calls).toEqual([]);
+  expect(w.submitted).toEqual([]);
+  // It looks again, less often each time.
+  expect(w.ran.filter((argv) => argv[0] === "find").length).toBeGreaterThan(2);
 });
 
 test("no relay: the module tries again, less often each time", async ($, on) => {
@@ -146,7 +171,9 @@ test("no relay: the module tries again, less often each time", async ($, on) => 
   on("session.start", (_, e) => ({ cwd: e.cwd }));
   on("session.id", () => ({ value: "sess-1" }));
   on("session.surfaces", () => ({ value: ["terminal"] as never }));
-  on("process.run", () => ({ value: { ...RUN, stdout: "4242 1000\n" } }));
+  on("process.run", (_, e) => ({
+    value: { ...RUN, stdout: e.argv[0] === "find" ? `${e.argv[1]}\n` : "4242 1000\n" },
+  }));
   on("http.fetch", () => {
     polls++;
     throw new Error("ENOENT");

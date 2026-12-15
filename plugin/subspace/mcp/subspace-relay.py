@@ -1692,6 +1692,9 @@ def coalesced_meta(items: list[dict]) -> dict[str, str]:
 
 
 _ATTRIBUTE_UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
+# A body must not open or close the tag, so that the text after it does not
+# look like it comes from outside the message.
+_TAG_IN_BODY = re.compile(r"<(/?)(subspace)", re.IGNORECASE)
 
 
 def mod_prompt_text(items: list[dict]) -> str:
@@ -1700,6 +1703,7 @@ def mod_prompt_text(items: list[dict]) -> str:
     meta = coalesced_meta(items)
     kind = _ATTRIBUTE_UNSAFE.sub("_", meta["kind"])
     body = "\n\n".join(item.get("content", "") for item in items)
+    body = _TAG_IN_BODY.sub(r"&lt;\1\2", body)
     return (
         f'<subspace kind="{kind}" severity="{meta["severity"]}" '
         f'count="{meta["count"]}">\n{body}\n</subspace>'

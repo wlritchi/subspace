@@ -51,11 +51,21 @@ async function isHost($: EngineInterface, isInteractive: boolean): Promise<boole
 }
 
 async function run($: EngineInterface, isInteractive: boolean): Promise<void> {
-  const relay = connect($, await relaySocket($));
+  const where = await relayPaths($);
+  const relay = connect($, where.socket);
+  let trusted = false;
   let retry = RETRY_MIN_MS;
   for (;;) {
     if (await isHost($, isInteractive)) {
       await $.clock.sleep(HOST_RECHECK_MS);
+      continue;
+    }
+    // The relay makes the state dir when it starts. Until it is there and
+    // private, the socket in it can be another user's.
+    trusted ||= await isPrivate($, where.dir, where.uid);
+    if (!trusted) {
+      await $.clock.sleep(retry);
+      retry = Math.min(retry * 2, RETRY_MAX_MS);
       continue;
     }
     const asked = await $.clock.now();
@@ -126,17 +136,45 @@ async function deliver(
 // The relay's socket: <state dir>/<Claude Code pid>.mod.sock, where the state
 // dir is $XDG_RUNTIME_DIR/claude-notifications, else
 // ${TMPDIR:-/tmp}/claude-notifications-<uid> (../lib/session_state.py).
-async function relaySocket($: EngineInterface): Promise<string> {
+async function relayPaths(
+  $: EngineInterface,
+): Promise<{ dir: string; socket: string; uid: string }> {
   // The parent of a command that this process runs is this process. Later
   // builds give CLAUDE_PID through $.process.hookEnv, but 2.1.301 refuses to
   // load a module that names it.
   const ids = await $.process.run(["sh", "-c", 'echo "$PPID $(id -u)"']);
   const [pid, uid] = ids.stdout.trim().split(" ");
-  if (!pid || !/^\d+$/.test(pid)) throw new Error("no Claude Code pid");
+  if (!pid || !/^\d+$/.test(pid) || !uid || !/^\d+$/.test(uid)) {
+    throw new Error("no Claude Code pid");
+  }
   const runtime = await $.env.get("XDG_RUNTIME_DIR");
   const temp = ((await $.env.get("TMPDIR")) || "/tmp").replace(/\/+$/, "") || "/tmp";
   const dir = runtime ? `${runtime}/claude-notifications` : `${temp}/claude-notifications-${uid}`;
-  return `${dir}/${pid}.mod.sock`;
+  return { dir, socket: `${dir}/${pid}.mod.sock`, uid };
+}
+
+// True if `dir` is a directory (not a link) of this user with mode 0700, as
+// the relay makes it. Under the temp dir the path is predictable, so another
+// local user can make it first and serve prompts from a socket in it. In a
+// sticky temp dir, no other user can replace a directory of this user.
+async function isPrivate($: EngineInterface, dir: string, uid: string): Promise<boolean> {
+  try {
+    const found = await $.process.run([
+      "find",
+      dir,
+      "-maxdepth",
+      "0",
+      "-type",
+      "d",
+      "-user",
+      uid,
+      "-perm",
+      "700",
+    ]);
+    return found.stdout.trim() === dir;
+  } catch {
+    return false;
+  }
 }
 
 function connect($: EngineInterface, socketPath: string): Relay {
