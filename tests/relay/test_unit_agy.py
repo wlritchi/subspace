@@ -192,6 +192,27 @@ def test_is_private_dir(tmp_path):
     assert not agy_state.is_private_dir(tmp_path / "missing")
 
 
+def test_make_private_dir(tmp_path):
+    shared = tmp_path / "s"
+    shared.mkdir()
+    shared.chmod(0o755)
+    assert agy_state.make_private_dir(shared)
+    assert shared.stat().st_mode & 0o777 == 0o700
+    # Already private: no change.
+    assert agy_state.make_private_dir(shared)
+
+
+def test_make_private_dir_does_not_follow_a_symlink(tmp_path):
+    target = tmp_path / "t"
+    target.mkdir()
+    target.chmod(0o755)
+    link = tmp_path / "l"
+    link.symlink_to(target)
+    assert not agy_state.make_private_dir(link)
+    assert target.stat().st_mode & 0o777 == 0o755
+    assert not agy_state.make_private_dir(tmp_path / "missing")
+
+
 # --------------------------------------------------------------------------- #
 # The relay's agy delivery
 # --------------------------------------------------------------------------- #
@@ -741,11 +762,28 @@ def test_a_tool_call_of_the_main_conversation_cancels_the_wake(relay, monkeypatc
     assert client._tools_wake_pending is False
 
 
-def test_relay_refuses_a_data_dir_that_is_not_private(relay, monkeypatch, data_dir):
-    data_dir.chmod(0o755)
-    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+def test_relay_refuses_a_data_dir_that_it_cannot_make_private(
+    relay, monkeypatch, data_dir, tmp_path
+):
+    link = tmp_path / "link"
+    link.symlink_to(data_dir)
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=link)
     anyio.run(client.serve_ipc)
     assert not agy_state.relay_socket(data_dir, AGY_PID).exists()
+
+
+def test_relay_makes_a_shared_data_dir_private(relay, monkeypatch, data_dir):
+    # agy makes the data directory with the umask.
+    data_dir.chmod(0o755)
+    client, _, _, _ = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    seen: list[bool] = []
+
+    async def scenario():
+        seen.append(agy_state.relay_socket(data_dir, AGY_PID).exists())
+
+    _serve(client, scenario)
+    assert seen == [True]
+    assert data_dir.stat().st_mode & 0o777 == 0o700
 
 
 def test_connect_script_gives_the_route(relay, monkeypatch, data_dir):

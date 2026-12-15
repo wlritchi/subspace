@@ -235,3 +235,26 @@ def is_private_dir(path: Path) -> bool:
         and info.st_uid == os.getuid()
         and not info.st_mode & 0o077
     )
+
+
+def make_private_dir(path: Path) -> bool:
+    """Set mode 0700 on `path` if it is a directory of this user, and return
+    is_private_dir(path). agy makes the plugin data directory with the umask
+    (usually mode 0755), and nothing else makes it private."""
+    if is_private_dir(path):
+        return True
+    if not hasattr(os, "getuid"):
+        return False
+    try:
+        # O_NOFOLLOW: do not change the mode of a symlink's target.
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if os.fstat(fd).st_uid == os.getuid():
+            os.fchmod(fd, 0o700)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return is_private_dir(path)

@@ -168,7 +168,9 @@ This is the id that hooks get, that names the presence lock, and that
   whose executable is agy. A hook's parent is the agy process. The relay
   listens on `<plugin data>/relay-<agy pid>.sock` (mode `0600`, in a
   directory with mode `0700`), and the hooks find the socket by their parent
-  pid.
+  pid. agy makes the data directory with the umask (usually mode `0755`), so
+  the relay, the hooks and the connect script set mode `0700` on it if it is a
+  directory of this user (not a symlink).
 - **The registered conversation.** It is the conversation whose presence lock
   the agy process holds. The relay reads `/proc/locks`, and finds the lock
   file in the presence directory by its inode. Each `PreInvocation` hook

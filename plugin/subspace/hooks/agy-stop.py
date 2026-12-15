@@ -51,7 +51,7 @@ def main() -> None:
         not isinstance(conversation_id, str)
         or not conversation_id
         or not data_dir
-        or not agy_state.is_private_dir(Path(data_dir))
+        or not agy_state.make_private_dir(Path(data_dir))
     ):
         return
     socket_path = agy_state.relay_socket(Path(data_dir), os.getppid())

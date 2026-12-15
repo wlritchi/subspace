@@ -62,7 +62,7 @@ def main() -> int:
         print("not connected: this shell has no agy route; run it with run_command in agy")
         return 1
     data_dir = agy_state.plugin_data_dir(PLUGIN_ROOT)
-    if not agy_state.is_private_dir(data_dir):
+    if not agy_state.make_private_dir(data_dir):
         print(f"not connected: {data_dir} is missing or not private to this user")
         return 1
     sockets = sorted(data_dir.glob("relay-*.sock"))

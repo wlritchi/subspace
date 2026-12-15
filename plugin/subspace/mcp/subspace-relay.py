@@ -2432,7 +2432,7 @@ class AgyClient(DaemonClient):
                 "no agy process or plugin data directory: the hook socket stays closed"
             )
             return
-        if not agy_state.is_private_dir(self._data_dir):
+        if not agy_state.make_private_dir(self._data_dir):
             _log(
                 f"{self._data_dir} is not private to this user; the hook socket stays closed"
             )

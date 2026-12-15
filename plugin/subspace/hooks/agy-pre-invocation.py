@@ -145,7 +145,7 @@ def main() -> None:
         isinstance(conversation_id, str)
         and conversation_id
         and data_dir
-        and agy_state.is_private_dir(Path(data_dir))
+        and agy_state.make_private_dir(Path(data_dir))
     ):
         socket_path = agy_state.relay_socket(Path(data_dir), agy_pid)
         age = agy_state.process_age(agy_pid)
