@@ -364,11 +364,14 @@ choices that replaced it.
   guard, as for the hook socket.
 - **Directory check.** The other way, the module must know that the socket is
   the relay's. Under the temp dir the path is predictable, and another local
-  user could make the directory first and serve prompts from it. The relay
-  does not serve from such a directory, and the module does not poll until
-  `find <dir> -maxdepth 0 -type d -user <uid> -perm 700` prints the directory
-  (a real directory of this user, mode 0700). After that the check holds: in
-  a sticky temp dir no other user can replace it.
+  user could make the directory first, or rename it away and put their own in
+  its place, and serve prompts from it. The relay does not serve from a
+  directory that is not private, and the module does not poll until a shell
+  check passes: the state dir is a real directory of this user with mode
+  0700, and its parent belongs to this user or root and is sticky or not
+  writable by others (`/tmp` and `$XDG_RUNTIME_DIR` pass). After a failed
+  call the module checks again, because the relay can restart and make the
+  directory again.
 - **Calls.** HTTP/1.1, one request for each connection, JSON bodies:
   - `GET /next?wait=<seconds>&session=<id>`: a long poll, at most 30 seconds.
     The reply is `{mode, session_id, batch}`, with `batch` null or

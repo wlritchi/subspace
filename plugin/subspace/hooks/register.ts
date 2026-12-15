@@ -61,7 +61,8 @@ async function run($: EngineInterface, isInteractive: boolean): Promise<void> {
       continue;
     }
     // The relay makes the state dir when it starts. Until it is there and
-    // private, the socket in it can be another user's.
+    // private, the socket in it can be another user's. Check again after
+    // each failed call: the relay can restart, and the dir with it.
     trusted ||= await isPrivate($, where.dir, where.uid);
     if (!trusted) {
       await $.clock.sleep(retry);
@@ -74,6 +75,7 @@ async function run($: EngineInterface, isInteractive: boolean): Promise<void> {
       reply = await relay.next(await $.session.id());
       retry = RETRY_MIN_MS;
     } catch {
+      trusted = false;
       await $.clock.sleep(retry);
       retry = Math.min(retry * 2, RETRY_MAX_MS);
       continue;
@@ -154,24 +156,22 @@ async function relayPaths(
 }
 
 // True if `dir` is a directory (not a link) of this user with mode 0700, as
-// the relay makes it. Under the temp dir the path is predictable, so another
-// local user can make it first and serve prompts from a socket in it. In a
-// sticky temp dir, no other user can replace a directory of this user.
+// the relay makes it, in a parent of this user or root that no other user
+// can rename it out of (sticky, or not writable by others). Under the temp
+// dir the path is predictable, so another local user can make it first, or
+// replace it, and serve prompts from a socket in it.
+const PRIVATE_CHECK = [
+  'd=$1; u=$2; p=$(dirname "$d");',
+  '[ -n "$(find "$d" -maxdepth 0 -type d -user "$u" -perm 700)" ] &&',
+  '[ -n "$(find -H "$p" -maxdepth 0 -type d \\( -user "$u" -o -user 0 \\)',
+  '\\( -perm -1000 -o \\( ! -perm -020 ! -perm -002 \\) \\))" ] &&',
+  "echo private",
+].join(" ");
+
 async function isPrivate($: EngineInterface, dir: string, uid: string): Promise<boolean> {
   try {
-    const found = await $.process.run([
-      "find",
-      dir,
-      "-maxdepth",
-      "0",
-      "-type",
-      "d",
-      "-user",
-      uid,
-      "-perm",
-      "700",
-    ]);
-    return found.stdout.trim() === dir;
+    const found = await $.process.run(["sh", "-c", PRIVATE_CHECK, "sh", dir, uid]);
+    return found.stdout.trim() === "private";
   } catch {
     return false;
   }
