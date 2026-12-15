@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "subspace": {
+      "command": "uv",
+      "args": ["run", "-qs", "mcp/subspace-relay.py"],
+      "cwd": ".",
+      "env": {
+        "SUBSPACE_HARNESS": "codex"
+      },
+      "env_vars": [
+        "CODEX_HOME",
+        "XDG_CONFIG_HOME",
+        "SUBSPACE_WS_URL",
+        "SUBSPACE_TOKEN",
+        "SUBSPACE_RELAY_LOG"
+      ]
+    }
+  }
+}

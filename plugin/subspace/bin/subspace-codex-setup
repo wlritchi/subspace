@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# vim: filetype=python
+"""Add the subspace hooks to the Codex user hooks file ($CODEX_HOME/hooks.json),
+or remove them with --remove.
+
+The hooks are `mcp_tool` hooks that call the relay's tools: SessionStart
+registers the session, and UserPromptSubmit and PostToolUse give the model the
+items that the relay could not push. They run no shell command.
+
+The plugin itself has no hooks. Codex makes every plugin hook untrusted again
+at each change of the plugin, but the trust of a user-level hook stays, so the
+user reviews these hooks once, in /hooks. The setup is idempotent. stdlib only.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+
+import codex_daemon  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Add the subspace hooks to the Codex user hooks file."
+    )
+    parser.add_argument(
+        "--remove", action="store_true", help="remove the subspace hooks instead"
+    )
+    parser.add_argument(
+        "--codex-home",
+        type=Path,
+        help="the Codex home directory (default: $CODEX_HOME, else ~/.codex)",
+    )
+    args = parser.parse_args(argv)
+    home = args.codex_home or codex_daemon.codex_home()
+    path = codex_daemon.hooks_path(home)
+    try:
+        data = codex_daemon.load_hooks_file(path)
+    except codex_daemon.HooksFileError as exc:
+        print(f"subspace-codex-setup: {exc}. Nothing changed.", file=sys.stderr)
+        return 1
+    if args.remove:
+        changed = codex_daemon.remove_relay_hooks(data)
+        if not changed:
+            print(f"{path} has no subspace hooks. Nothing changed.")
+            return 0
+        codex_daemon.write_hooks_file(path, data)
+        print(
+            f"Removed the subspace hooks for {', '.join(changed)} from {path}. "
+            "Hooks after them in the file move up, so Codex can ask you to "
+            "review those again."
+        )
+        return 0
+    changed = codex_daemon.add_relay_hooks(data)
+    if not changed:
+        print(f"{path} already has the subspace hooks. Nothing changed.")
+        return 0
+    codex_daemon.write_hooks_file(path, data)
+    print(
+        f"Added the subspace hooks for {', '.join(changed)} to {path}. Codex "
+        "asks you to review them at its next start (or open /hooks): trust "
+        "them, so that the relay starts with each session."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
