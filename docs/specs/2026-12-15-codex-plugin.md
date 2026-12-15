@@ -1,0 +1,361 @@
+# Codex CLI plugin
+
+Status: draft. Date: 2026-12-15.
+
+This spec uses the terms of the [identity spec](2026-10-10-identity.md), the
+[launcher wake spec](2026-10-28-launcher-wake.md) and the
+[agy plugin spec](2026-12-10-agy-plugin.md). The facts about Codex come from
+the Codex documentation, the `openai/codex` source, and a spike with Codex CLI
+0.177.4 (see "Spike results" at the end).
+
+## Problem
+
+A Codex CLI session must take part in subspace as a Claude Code session and an
+agy session do. Messages, PR updates and callbacks must reach the agent with no
+`catch_up` call.
+
+Codex has no equivalent of the `claude/channel` MCP capability: it only logs
+the notifications of an MCP server. But Codex runs its conversations in a
+local app-server daemon, and any client of the daemon can start or steer a
+turn. This spec uses that daemon for the push.
+
+## Goals
+
+- Deliver messages, PR events and callbacks to a Codex session while it is
+  idle and while a turn runs, with no tool call by the agent.
+- Use the same subspace server and protocol as the other relays. A Codex
+  session is a subspace session like any other.
+- Keep the rules of the relay: ack a message only when Codex has it, replay
+  what is not acked, gate agent messages by the session's threshold.
+- Wake a stopped Codex session through the launcher wake.
+
+## Non-goals
+
+- The launcher side: how Hyperspace starts and resumes Codex. That belongs to
+  Hyperspace. This spec says only what subspace needs from it.
+- Codex Cloud, the desktop app and `codex exec`.
+- The `wake_on_agent_messages` and `agent_message_board` features of Codex.
+  They are under development and off by default.
+
+## What Codex gives
+
+The spike verified these facts (Codex CLI 0.177.4):
+
+- **The daemon.** By default an interactive `codex` TUI is a client of a shared
+  app-server daemon, one for each user and `CODEX_HOME`. Conversations
+  ("threads") run in the daemon, not in the TUI. The daemon listens on
+  `$CODEX_HOME/app-server-control/app-server-control.sock`, with JSON-RPC over
+  a WebSocket on the Unix socket. The socket has no token: the source makes
+  the socket `0600` in a `0700` directory. A client sends `initialize`
+  (`capabilities.experimentalApi: true` for the queue methods), then
+  `initialized`.
+- **`turn/start`.** On an idle loaded thread, it starts a turn, and the TUI
+  that has the thread open shows the text as a user prompt and runs the turn.
+  On a thread with a running turn, it steers that turn: the model gets the
+  text after the next tool step, in the same turn. The source confirms this
+  (`start_or_steer_turn`). The `UserPromptSubmit` hook runs with the text as
+  `prompt`.
+- **`thread/queue/add`.** On an idle loaded thread it starts a turn at once.
+  The source says that it waits for the end of a running turn, and that on a
+  thread that is not loaded it runs at the next resume.
+  `codex queue --thread <id> --message <text> --resume` calls it, and with
+  `--resume` loads the thread in the daemon and runs the turn with no TUI.
+- **`thread/inject_items`.** It adds raw Responses items to the thread, and
+  starts no turn. A developer-role message is not shown in the TUI, and the
+  model gets it with the developer role at the next model call.
+- **MCP.** The daemon starts one stdio process for each thread for each MCP
+  server that negotiates an MCP protocol before 2026-07-28 (the relay's SDK
+  does). Its parent process is the daemon. The process stops when the thread
+  unloads: after `/new`, and about 60 s after the last client leaves. The
+  environment is a whitelist (`HOME`, `PATH`, `USER`, `LANG`, `TERM` and a few
+  more), plus `env` and the names in `env_vars`; it has no `CODEX_HOME` and no
+  `PLUGIN_ROOT`. A relative `cwd` is relative to the plugin root. Each
+  `tools/call` has `_meta.threadId` and `_meta.sessionId`.
+- **Lazy start.** At the first start, the daemon starts the server with the
+  thread and caches its tool list. After that, it starts the server only when
+  something calls it. In the spike, the `SessionStart` hook's call started it.
+- **Hooks.** `SessionStart` runs when the first prompt creates a thread
+  (`source: startup`) and when the daemon loads a thread again
+  (`source: resume`). `session_id` is the thread id. Hooks are children of the
+  daemon, with `PLUGIN_ROOT` and `PLUGIN_DATA`. Their `TMUX_PANE` is the pane
+  of the daemon, not of the TUI.
+- **`mcp_tool` hooks.** A hook can be a call to a tool of an MCP server, with
+  the hook input in the arguments:
+  `{"type": "mcp_tool", "server": "subspace", "tool": "…", "input": {"session": "${session_id}"}}`.
+  The call has `_meta.threadId`, and it needs no tool approval. A text result
+  with `hookSpecificOutput.additionalContext` reaches the model.
+- **Plugins.** Codex reads `.codex-plugin/plugin.json` before
+  `.claude-plugin/plugin.json`. When the manifest names `mcpServers` and
+  `hooks` files, Codex uses only those, not `.mcp.json` and
+  `hooks/hooks.json`. A legacy `.mcp.json` gets no `${CLAUDE_PLUGIN_ROOT}`
+  expansion, so the Claude Code file does not work in Codex. Codex has no
+  plugin options.
+- **Hook trust.** Codex runs a plugin's hooks only after the user reviews them
+  in `/hooks`. The trust stores a hash of the hook and a hash of the whole
+  plugin. A change to any file of the plugin, also a file that no hook uses,
+  makes every hook of the plugin `modified`, and the hooks stop until the user
+  reviews them again.
+
+## Design
+
+```
+subspace server ──WebSocket──▶ relay (MCP server, one per thread, in the daemon)
+                                 │  ▲
+     turn/start (daemon socket) ─┘  │ mcp_tool hooks: SessionStart, claims
+                                    │
+                                 Codex app-server daemon ◀── TUI
+```
+
+The plugin's MCP server is the relay. The daemon starts one for each thread,
+and it lives as long as the daemon has the thread loaded. It holds the
+WebSocket to the subspace server, registers the session, and gives the
+subspace tools. To deliver, it calls `turn/start` on its own thread through the
+daemon socket.
+
+### Layout
+
+The Codex plugin is the existing plugin directory, `plugin/subspace`, as a
+multi-provider plugin, as for agy.
+
+```
+plugin/subspace/
+├── .claude-plugin/plugin.json      # Claude Code (unchanged)
+├── .antigravity-plugin/plugin.json # agy (unchanged)
+├── .codex-plugin/plugin.json       # Codex manifest
+├── codex-mcp.json                  # Codex: the relay, with SUBSPACE_HARNESS=codex
+├── codex-hooks.json                # Codex: mcp_tool hooks
+├── mcp/subspace-relay.py           # one relay; the harness picks the delivery
+└── lib/                            # shared; new: codex_daemon.py
+```
+
+`.codex-plugin/plugin.json` names `"mcpServers": "./codex-mcp.json"` and
+`"hooks": "./codex-hooks.json"`. `codex-mcp.json` runs the relay with
+`"command": "uv"`, `"args": ["run", "-qs", "mcp/subspace-relay.py"]` and
+`"cwd": "."`, sets `SUBSPACE_HARNESS=codex` in `env`, and forwards
+`CODEX_HOME`, `XDG_CONFIG_HOME`, `SUBSPACE_WS_URL`, `SUBSPACE_TOKEN` and
+`SUBSPACE_RELAY_LOG` with `env_vars`. The relay gets the environment of the
+daemon, not of the TUI: the daemon keeps the environment that it started with.
+Thus the configuration files of the
+[relay config files spec](2026-12-11-relay-config-files.md) are the way to
+set up a remote server. The environment works only if it was set when the
+daemon started.
+
+Install:
+
+```bash
+codex plugin marketplace add wlritchi/subspace
+codex plugin add subspace@subspace
+```
+
+Codex reads `.claude-plugin/marketplace.json`, so the repository needs no
+second marketplace file. A marketplace install takes the plugin at the commit
+that it fetched; `codex plugin marketplace upgrade` takes a new one.
+
+The relay script gets a third delivery implementation, `CodexClient`, beside
+the channel delivery and `AgyClient`. The tools, the WebSocket loop, the
+threshold gate and the debounce stay common.
+
+### Identity
+
+The subspace session id of a Codex session is its **root thread id**. This is
+the id that hooks get as `session_id`, that `codex resume <id>` and
+`codex queue --thread <id>` take, and that the relay calls `turn/start` on.
+
+- **Registration.** A `SessionStart` `mcp_tool` hook calls the relay's
+  `codex_session_start` tool with `{"session": "${session_id}", "source":
+  "${source}"}`. The call starts the relay if it is not running, and its
+  `_meta.threadId` names the relay's thread. The relay registers that thread
+  id if it is the `session` of the hook input.
+- **Subagents.** A subagent thread has its own thread id, and its hooks get
+  the root's `session_id`. If a relay's `_meta.threadId` is not the hook's
+  `session`, the relay is the relay of a subagent thread: it does not
+  register, and its tools act for the root session, as subagent calls do in
+  the agy relay.
+- **Tool calls.** The relay uses `_meta.threadId` of each call. If the relay
+  has no registered thread yet (the hooks are not trusted), the first tool
+  call registers it.
+- **Register frame.** The relay sends `harness: "codex"` in `register`.
+
+### Delivery
+
+The relay keeps the threshold gate, the held list for `catch_up`, and the
+debounce of the other relays. Only the last step changes.
+
+- **Push.** The relay calls `turn/start` with the text as one `text` input on
+  its thread, through the daemon socket. This works when the session is idle
+  and when a turn runs. A debounced burst is one call.
+- **Ack.** The relay acks the items when `turn/start` returns a turn. From
+  then on, the daemon has the text in its thread history.
+- **Failure.** If the call fails, the relay keeps the items and tries again
+  with backoff, as the agy relay does. After three failures in a row it holds
+  the items for a claim (see "Fallback") until the next success.
+
+The relay uses `turn/start`, not `thread/queue/add`: a queued item waits for
+the end of a running turn, and a steer reaches the model at the next step.
+
+**Text.** The TUI shows the text as a user prompt, and the model gets it in the
+user role. So each block starts with a line that names the source and says
+that it is not from the user: `subspace message from reviewer in #ops
+(msg:…, not from the user):`, then the content. This is the agy text with a
+change to the first line.
+
+The text could go in a developer-role `thread/inject_items` item, with a short
+`turn/start` such as `subspace: 2 new items` to start the turn. The model then
+gets the items with more authority than a user message, and the user does not
+see them in the TUI. This spec does not use it for agent messages. It can be
+an option for PR events and callbacks, which come from the server, not from
+another agent.
+
+**Hyperspace.** The `UserPromptSubmit` hook of the Hyperspace Codex plugin
+sees each pushed text as a prompt. It must know the `subspace ` prefix, so
+that a push does not reopen a `done` session as a prompt of the user does.
+This is the same requirement as for the agy tmux nudge.
+
+### The daemon and the embedded server
+
+A TUI that starts with `--no-daemon`, with `-c` overrides that are not
+trivial, or with `--dangerously-bypass-hook-trust` runs its own embedded
+app-server, with no daemon socket. Its threads and their relays run in that
+process.
+
+A relay in an embedded server must not call `turn/start` through the daemon:
+the daemon would load the thread and run a turn while the embedded server
+also has the thread open, which gives two writers. So the relay pushes only if
+its parent process is the daemon, whose pid is in
+`$CODEX_HOME/app-server-daemon/daemon.pid`. Else it uses the fallback.
+
+### Fallback: claims
+
+With no push (an embedded server, or failed sends), the relay holds the items
+for a claim, as the agy relay does. `UserPromptSubmit` and `PostToolUse`
+`mcp_tool` hooks call the relay's `codex_claim` tool. The relay returns the
+held items as `additionalContext` (at most 10,000 tokens for an `mcp_tool`
+hook) and acks them at the next hook call of the same thread, which shows that
+the model call ran. `catch_up` works in all modes.
+
+### Hold, ack and replay
+
+The server does not change.
+
+- **Relay start.** The relay starts with the thread or at the
+  `SessionStart` call. It connects and registers when it knows the thread id,
+  and the server sends it the unacked items. It pushes them at once: a resume
+  that starts with a prompt (the launcher's) gets them as a steer of that
+  first turn; a resume with no prompt gets them as a new turn.
+- **Thread unload.** When the daemon unloads the thread, it stops the relay,
+  and the connection closes. Items stay unacked in the server. After the
+  grace time, the wake rules apply.
+- **Delivery is at least once,** as in the other relays: a crash between
+  `turn/start` and the ack gives the items again on the next connection.
+
+### Hook trust
+
+The relay starts lazily and learns its thread id from the `SessionStart` hook.
+With no trusted hook, a new thread gets no relay until the agent calls a
+subspace tool, so no push reaches it.
+
+Codex makes every plugin hook untrusted at each change of the plugin. A
+marketplace install tracks `main`, so each plugin change would stop the hooks
+until the user reviews them again. Two ways out:
+
+1. **User-level hooks.** A setup command, `subspace-codex-setup`, writes the
+   `mcp_tool` hooks to `$CODEX_HOME/hooks.json`, and the plugin has no hooks.
+   The trust of a user-level hook has no plugin content hash, so the user
+   reviews the hooks once. The hook definitions never change, because they
+   only name the relay's tools.
+2. **Plugin hooks** with a review after each plugin upgrade. The relay says in
+   each tool result when it has no registered thread, so the agent can ask the
+   user to review the hooks.
+
+This spec takes the first way. The plugin can also set
+`"required": true` on the relay, if that makes the daemon start it with each
+thread (not checked).
+
+### Tool approvals
+
+Codex asks the user before each MCP tool call, unless the configuration
+allows the tool. Hook calls need no approval. The README gives the setting
+that allows the subspace tools
+(`[plugins."subspace@subspace".mcp_servers.subspace]`).
+
+### Wake
+
+The launcher wake works for Codex sessions with `harness: "codex"` in the
+`register` frame, as for agy.
+
+**Resume.** Hyperspace owns the launcher. Codex gives it two ways:
+
+- `codex queue --thread <id> --message <prompt> --resume` loads the thread in
+  the daemon and runs the turn with no TUI. The relay starts with the
+  `SessionStart` hook, registers, and steers the held items into that turn.
+  The person can attach later with `codex resume <id>`.
+- `codex resume <id>` in a tmux window, as for Claude Code and agy.
+
+The launcher must not resume a thread that another app-server has loaded.
+
+## Security
+
+- **The daemon socket.** Each process of the user can start turns through it.
+  The relay adds no new access: it is a process of the same user. The relay
+  calls only `initialize`, `turn/start` and, for the checks,
+  `thread/loaded/list`, on its own thread id.
+- **User framing.** A pushed text reaches the model as a user message. A
+  message from another agent thus has the authority of the user unless the
+  model reads the first line. The first line of each block names the sender
+  and says that it is not from the user. The threshold and the `max_severity`
+  of the sender's account apply as before.
+- **The relay environment.** The daemon does not give the relay its full
+  environment. The relay reads the credential from the token file; it never
+  writes it to the thread or to a log.
+- **Hooks in the user configuration.** The setup command adds only `mcp_tool`
+  hooks, which run no shell command.
+
+## Checks before implementation
+
+| Check                                                             | Why                                   |
+| ----------------------------------------------------------------- | ------------------------------------- |
+| `_meta.threadId` and the hook `session_id` for a subagent call    | the subagent rule of "Identity"       |
+| A user-level `mcp_tool` hook calls a plugin's MCP server by name  | the first way of "Hook trust"         |
+| A user-level hook stays trusted after a plugin upgrade            | the first way of "Hook trust"         |
+| `"required": true` starts the relay with each thread              | a relay with no hook                  |
+| `turn/start` on a thread in an embedded server                    | the two-writer rule; the parent check |
+| `codex plugin marketplace add` with the existing marketplace file | the install                           |
+| `SessionStart` for `codex resume <id>` with no prompt             | when a person's resume registers      |
+
+## Tests
+
+- Unit: the parent check, from fixture `/proc` files and a daemon pid file.
+- Unit: the `codex_session_start` rules: a root thread registers, a subagent
+  thread does not.
+- Unit: `turn/start` success acks; failures retry and then hold for a claim.
+- Unit: claim, ack at the next hook call; a claim with no next call keeps the
+  items.
+- Manual, Codex in tmux: idle delivery, delivery during a turn, `/new`, a quit
+  and a `codex queue --resume` wake, an embedded server (`--no-daemon`).
+
+## Spike results
+
+Codex CLI 0.177.4, one TUI in a private tmux server, connected to the shared
+daemon, 2026-12-15. The probe plugin came from a local marketplace. It had a
+`.codex-plugin/plugin.json` that named `codex-mcp.json` and `codex-hooks.json`,
+and decoy `.mcp.json` and `hooks/hooks.json` files. Its stdio MCP server logged
+its process, environment and requests. It could call the daemon socket on its
+own thread after a delay. Command hooks logged their input and environment,
+and a `SessionStart` `mcp_tool` hook called the server.
+
+| Question                                          | Result                                                                                                                                                                                                                                |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Which files does Codex load from the plugin?      | Only the files that `.codex-plugin/plugin.json` names. The decoy MCP server never started, and `hooks/list` showed no decoy hook.                                                                                                     |
+| What is the MCP server's process and environment? | A child of the daemon, one for each thread; `/new` started a new one, and the old one stopped. The environment was the whitelist plus `env`. `cwd` was the installed plugin root.                                                     |
+| What does a tool call carry?                      | `_meta.threadId`, `_meta.sessionId` (both the thread id), `plugin_id`, and `x-codex-turn-metadata` with `turn_id`, `turn_trigger` and the model.                                                                                      |
+| Does an `mcp_tool` hook work?                     | Yes. `SessionStart` called the tool with `${session_id}` and `${source}` expanded and `_meta.threadId` set, with no approval prompt. The model got the `additionalContext` of the result.                                             |
+| `turn/start` from the relay on an idle thread     | The TUI showed the text as a user prompt and ran the turn. `UserPromptSubmit` got the text as `prompt`.                                                                                                                               |
+| `turn/start` during a turn                        | The text reached the model after the running `sleep 45` tool step, in the same turn. The TUI showed it inline.                                                                                                                        |
+| `thread/queue/add` on an idle thread              | It started a turn at once; the TUI showed a user prompt.                                                                                                                                                                              |
+| Developer-role `thread/inject_items`              | Not shown in the TUI. At the next turn, the model had the text and named its role as developer.                                                                                                                                       |
+| Wake with no TUI                                  | After `/quit`, the thread unloaded and its server stopped. `codex queue --thread <id> --message … --resume` loaded the thread, started a new server, ran `SessionStart` (`source: resume`) and its `mcp_tool` call, and ran the turn. |
+| Lazy start                                        | The first server started when the TUI opened. Later servers started at the `SessionStart` hook's call.                                                                                                                                |
+| Hook environment                                  | `PLUGIN_ROOT`, `PLUGIN_DATA`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`; `TMUX_PANE` was the daemon's pane, not the TUI's.                                                                                                           |
+| Hook trust after a plugin change                  | A change to the MCP server script only, and a reinstall, made all six hooks `modified`.                                                                                                                                               |
+
+The spike used 9 short model turns.
