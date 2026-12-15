@@ -2471,7 +2471,8 @@ def codex_item_heading(item: dict) -> str:
         sender = _one_line(meta.get("from") or "") or "an agent"
         context = _one_line(meta.get("context") or "")
         if context.startswith("dm:"):
-            where = " in a DM"  # the key lists the participants: long, no news
+            # The key lists all participants. It is long and adds no information.
+            where = " in a DM"
         else:
             where = f" in {context}" if context else ""
         return f"subspace message from {sender}{where} ({tags}):"
@@ -2562,8 +2563,8 @@ class CodexClient(DaemonClient):
 
     def __init__(self, socket_path: Path | None) -> None:
         super().__init__()
-        # Every item goes to delivery. The buffer holds the items that wait
-        # for a push or a claim.
+        # Mode "push": every item goes to delivery. Items that cannot be
+        # pushed now wait in the buffer for a push or a claim.
         self._mode = "push"
         # The daemon socket, or None if the relay does not run under the
         # daemon (an embedded app-server): then only claims deliver.
