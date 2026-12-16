@@ -61,6 +61,19 @@ NOW = datetime(2027, 1, 4, 12, 0, tzinfo=TORONTO).timestamp()
             {"prompt": "p", "cron": "0 9 * * *", "until": NOW + 60},
             "before the first fire",
         ),
+        # JSON parsing accepts NaN and Infinity; the heap must not get them.
+        ({"prompt": "p", "at": float("nan")}, "must be an epoch time"),
+        ({"prompt": "p", "at": float("inf")}, "must be an epoch time"),
+        ({"prompt": "p", "at": True}, "must be an epoch time"),
+        ({"prompt": "p", "at": NOW + 1e12}, "100 years ahead"),
+        ({"prompt": "p", "delay_seconds": 10**30}, "100 years"),
+        (
+            {"prompt": "p", "cron": "0 9 * * *", "until": float("nan")},
+            "must be an epoch time",
+        ),
+        # Every minute on 29 February: the first fire is more than a year
+        # away, and the gap check starts there.
+        ({"prompt": "p", "cron": "* * 29 2 *"}, "60 s apart"),
     ],
 )
 def test_wake_create_errors(server: ModuleType, msg: dict, error: str) -> None:

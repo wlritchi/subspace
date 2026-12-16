@@ -51,6 +51,8 @@ def test_parse_fields() -> None:
         "*/0 * * * *",
         "a * * * *",
         "1,,2 * * * *",
+        # A digit outside ASCII: str.isdigit is true, int() fails.
+        "² * * * *",
         "",
     ],
 )

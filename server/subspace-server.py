@@ -52,6 +52,7 @@ import asyncio
 import itertools
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -104,6 +105,9 @@ MAX_TOPIC_CHARS = 200
 MAX_REOPEN_CHARS = 200
 # The longest prompt of a scheduled wake, in characters.
 MAX_WAKE_PROMPT_CHARS = 4000
+# The farthest a wake's time can be ahead of now.
+MAX_WAKE_AHEAD_YEARS = 100
+MAX_WAKE_AHEAD_SECONDS = MAX_WAKE_AHEAD_YEARS * 366 * 86400.0
 # How often to check the accounts file for changes and credentials for expiry.
 ACCOUNTS_CHECK_SECONDS = 5.0
 # A connect starts an accounts check only if the last check ended at least this
@@ -527,8 +531,20 @@ async def _wake_timer_loop() -> None:
             pass
 
 
-def _is_number(value: object) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+def _epoch(msg: dict, name: str, now: float) -> float:
+    """The epoch time ``msg[name]``. Raises RequestError for a value that is
+    not a finite number, or that is too far in the future. JSON parsing
+    accepts NaN and Infinity, and the timer's heap must not get them."""
+    value = msg[name]
+    if (
+        not isinstance(value, int | float)
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+    ):
+        raise RequestError(f"{name} must be an epoch time")
+    if value > now + MAX_WAKE_AHEAD_SECONDS:
+        raise RequestError(f"{name} is more than {MAX_WAKE_AHEAD_YEARS} years ahead")
+    return float(value)
 
 
 def _parse_wake_request(msg: dict, account: accounts.Account, now: float) -> dict:
@@ -549,25 +565,24 @@ def _parse_wake_request(msg: dict, account: accounts.Account, now: float) -> dic
         raise RequestError(
             f"{exc}; give an IANA zone name, such as America/Toronto"
         ) from None
-    until = msg.get("until")
-    if until is not None:
+    until: float | None = None
+    if msg.get("until") is not None:
         if given[0] != "cron":
             raise RequestError("until is only for a cron")
-        if not _is_number(until):
-            raise RequestError("until must be an epoch time")
-        until = float(until)
+        until = _epoch(msg, "until", now)
     if given[0] == "at":
-        at = msg["at"]
-        if not _is_number(at):
-            raise RequestError("at must be an epoch time")
-        if float(at) <= now:
-            raise RequestError(f"at {_local_iso(float(at), tz)} is in the past")
-        at = float(at)
+        at = _epoch(msg, "at", now)
+        if at <= now:
+            raise RequestError(f"at {_local_iso(at, tz)} is in the past")
         return {"schedule": {"at": at}, "tz": tz, "until": None, "next_at": at}
     if given[0] == "delay_seconds":
         delay = msg["delay_seconds"]
         if not isinstance(delay, int) or isinstance(delay, bool) or delay < 1:
             raise RequestError("delay_seconds must be an integer >= 1")
+        if delay > MAX_WAKE_AHEAD_SECONDS:
+            raise RequestError(
+                f"delay_seconds is more than {MAX_WAKE_AHEAD_YEARS} years"
+            )
         at = now + delay
         return {"schedule": {"at": at}, "tz": tz, "until": None, "next_at": at}
     try:
@@ -584,7 +599,9 @@ def _parse_wake_request(msg: dict, account: accounts.Account, now: float) -> dic
         )
     floor = account.min_wake_period_seconds
     if floor > 0:
-        gap = cron.shortest_gap(expr, zone, now, floor=floor)
+        # From the first fire, not from now: a cron such as "* * 29 2 *" can
+        # have its first fire more than a year away.
+        gap = cron.shortest_gap(expr, zone, next_at - 1.0, floor=floor)
         if gap is not None and gap < floor:
             raise RequestError(
                 f'cron "{expr.expr}" fires {_duration(gap)} apart, and this '
@@ -858,6 +875,13 @@ async def _dispatch_loop(conn: Connection) -> None:
             if key and account is not None:
                 due = WAKES.pending(key) if "schedule" in account.permissions else []
                 for entry in due:
+                    # An ack on another connection of the session can clear
+                    # the occurrence while this loop waits on a send.
+                    if (
+                        entry.get("pending") is None
+                        or WAKES.get(key, entry["id"]) is not entry
+                    ):
+                        continue
                     nid = scheduler.notify_id(entry)
                     if nid in conn.inflight:
                         continue
@@ -2010,6 +2034,10 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
             account, webhook = target
             items = _wake_items(key, record.wake_covered)
             scheduled = _scheduled_wake_items(key)
+            if not scheduled:
+                # The backoff is for the wakes that failed. A later wake
+                # starts again from the first delay.
+                WAKE_RETRIES.pop(key, None)
             # A request to reopen does not wait out the cooldown: the refusal
             # that it answers usually started one.
             reopening = _reopen_request(items) is not None

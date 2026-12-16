@@ -34,8 +34,12 @@ import storage
 WAKE_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 # The id of a notify for an occurrence: wake:<wake id>:<due time in ms>.
 _NOTIFY_ID_RE = re.compile(r"^wake:([0-9a-f]{32}):(\d+)\Z")
-# A fire that counts missed fires after a long downtime stops counting here.
+# The most missed fires that one call to fire counts for one wake. This bounds
+# the work after a long downtime.
 MAX_COUNTED_FIRES = 100_000
+# The delay before fire_due tries again a wake whose fire failed, such as on a
+# full disk.
+FIRE_RETRY_SECONDS = 60.0
 UTC = "UTC"
 
 
@@ -131,6 +135,9 @@ class WakeStore:
         # (next_at, session key, wake id). An item whose entry is gone or has
         # another next_at is stale and skipped.
         self._heap: list[tuple[float, str, str]] = []
+        # (session key, wake id): the time of the next try of a fire that
+        # failed. Its heap item is not stale.
+        self._retries: dict[tuple[str, str], float] = {}
 
     # --- persistence ------------------------------------------------------
 
@@ -159,6 +166,7 @@ class WakeStore:
         becomes a one-shot wake."""
         self._wakes = {}
         self._heap = []
+        self._retries = {}
         if not self.root.is_dir():
             return
         for path in sorted(self.root.glob("*/*.json")):
@@ -197,7 +205,8 @@ class WakeStore:
         def soonest(entry: dict) -> float:
             if entry.get("pending") is not None:
                 return float(entry["pending"]["due_at"])
-            return float(entry["next_at"])
+            next_at = entry.get("next_at")
+            return float("inf") if next_at is None else float(next_at)
 
         return sorted(self._wakes.get(key, {}).values(), key=soonest)
 
@@ -216,7 +225,9 @@ class WakeStore:
         while self._heap:
             at, key, wake_id = self._heap[0]
             entry = self.get(key, wake_id)
-            if entry is not None and entry.get("next_at") == at:
+            if entry is not None and (
+                entry.get("next_at") == at or self._retries.get((key, wake_id)) == at
+            ):
                 return at
             heapq.heappop(self._heap)
         return None
@@ -300,13 +311,19 @@ class WakeStore:
                 continue
             try:
                 self.fire(entry, now)
-            except Exception as exc:  # noqa: BLE001 - one bad file must not stop the rest
+            except Exception as exc:  # noqa: BLE001 - one bad wake must not stop the rest
+                # fire changes nothing when it fails. Try again later: the
+                # file still has the earlier next_at, so a restart also fires.
                 print(
-                    f"subspace: wake {wake_id} failed to fire: {exc!r}", file=sys.stderr
+                    f"subspace: wake {wake_id} failed to fire, trying again in "
+                    f"{FIRE_RETRY_SECONDS:.0f} s: {exc!r}",
+                    file=sys.stderr,
                 )
-                entry["next_at"] = None
-                self._save(entry)
+                retry_at = now + FIRE_RETRY_SECONDS
+                self._retries[(key, wake_id)] = retry_at
+                heapq.heappush(self._heap, (retry_at, key, wake_id))
                 continue
+            self._retries.pop((key, wake_id), None)
             if key not in fired:
                 fired.append(key)
         return fired
@@ -314,7 +331,7 @@ class WakeStore:
     def fire(self, entry: dict, now: float) -> None:
         """Make or update the wake's occurrence for each fire up to ``now``,
         and compute the next fire. The file is written before the caller
-        delivers."""
+        delivers. If the write fails, ``entry`` is not changed."""
         first = float(entry["next_at"])
         count = 1
         last = first
@@ -331,16 +348,23 @@ class WakeStore:
             last = at
         pending = entry.get("pending")
         if pending is None:
-            entry["pending"] = {"due_at": last, "missed": count - 1, "woken": False}
+            pending = {"due_at": last, "missed": count - 1, "woken": False}
         else:
             # The earlier occurrence was not acked: merge into it. It is a new
             # fire, so an offline session is woken again.
-            pending["missed"] = int(pending.get("missed", 0)) + count
-            pending["due_at"] = last
-            pending["woken"] = False
-        entry["fires"] = int(entry.get("fires", 0)) + count
-        entry["next_at"] = upcoming
-        self._save(entry)
+            pending = {
+                "due_at": last,
+                "missed": int(pending.get("missed", 0)) + count,
+                "woken": False,
+            }
+        updated = {
+            **entry,
+            "pending": pending,
+            "fires": int(entry.get("fires", 0)) + count,
+            "next_at": upcoming,
+        }
+        self._save(updated)
+        entry.update(updated)
         if upcoming is not None:
             heapq.heappush(self._heap, (upcoming, entry["session_id"], entry["id"]))
 

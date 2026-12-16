@@ -36,7 +36,7 @@ _FIELDS = (
 
 
 class CronError(ValueError):
-    """The expression does not parse."""
+    """Raised for an invalid cron expression."""
 
 
 @dataclass(frozen=True)
@@ -63,7 +63,7 @@ class Cron:
 
 
 def _parse_number(text: str, name: str, low: int, high: int) -> int:
-    if not text.isdigit():
+    if not (text.isascii() and text.isdigit()):
         raise CronError(f"{name}: {text!r} is not a number")
     value = int(text)
     if not low <= value <= high:

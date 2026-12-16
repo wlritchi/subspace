@@ -202,3 +202,45 @@ def test_soonest_first(store: scheduler.WakeStore) -> None:
     )
     assert [e["id"] for e in store.wakes(KEY)] == [early["id"], late["id"]]
     assert store.count(KEY) == 2
+
+
+def _one_shot(store: scheduler.WakeStore, key: str, prompt: str) -> dict:
+    return store.create(
+        key,
+        prompt=prompt,
+        schedule={"at": 100.0},
+        tz="UTC",
+        until=None,
+        next_at=100.0,
+        now=1.0,
+    )
+
+
+def test_a_failed_write_changes_nothing_and_fires_again(
+    store: scheduler.WakeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _one_shot(store, KEY, "a")
+    other = _one_shot(store, "default/s2", "b")
+    save = store._save
+
+    def full_disk(entry: dict) -> None:
+        if entry["id"] == first["id"]:
+            raise OSError(28, "No space left on device")
+        save(entry)
+
+    monkeypatch.setattr(store, "_save", full_disk)
+    # The other session still gets its fire.
+    assert store.fire_due(105.0) == ["default/s2"]
+    assert other["pending"] is not None
+    assert first["pending"] is None and first["fires"] == 0
+    assert store.next_due() == 105.0 + scheduler.FIRE_RETRY_SECONDS
+    monkeypatch.setattr(store, "_save", save)
+    assert store.fire_due(200.0) == [KEY]
+    assert first["pending"] == {"due_at": 100.0, "missed": 0, "woken": False}
+    assert store.next_due() is None
+
+
+def test_a_wake_with_no_next_fire_sorts_last(store: scheduler.WakeStore) -> None:
+    entry = _one_shot(store, KEY, "a")
+    entry["next_at"] = None
+    assert store.wakes(KEY) == [entry] and store.pending(KEY) == []
