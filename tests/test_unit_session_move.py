@@ -1,6 +1,6 @@
 # vim: filetype=python
 """Unit tests for the parts of move_session in lib/: the session registry, the
-PR tracker subscribers and the callback store."""
+PR tracker subscribers and the wake store."""
 
 from pathlib import Path
 
@@ -122,12 +122,25 @@ def test_rekey_pr_subscriber(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert loaded.acked["default/new"] == {"e1"}
 
 
-def test_move_callbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_move_wakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SUBSPACE_DATA_DIR", str(tmp_path))
-    callback_id = scheduler.schedule("default/old", 100.0)
-    assert scheduler.move_session("default/old", "default/new") == 1
-    assert scheduler.pending("default/old") == []
-    (entry,) = scheduler.pending("default/new")
-    assert entry["id"] == callback_id
+    store = scheduler.WakeStore()
+    made = store.create(
+        "default/old",
+        prompt="p",
+        schedule={"cron": "0 9 * * *"},
+        tz="UTC",
+        until=None,
+        next_at=100.0,
+        now=1.0,
+    )
+    assert store.move_session("default/old", "default/new") == 1
+    assert store.wakes("default/old") == []
+    (entry,) = store.wakes("default/new")
+    assert entry["id"] == made["id"]
     assert entry["session_id"] == "default/new"
-    assert scheduler.move_session("default/old", "default/new") == 0
+    assert store.move_session("default/old", "default/new") == 0
+    # The move is on disk, and the timer fires the wake for the new session.
+    store.load()
+    assert [e["id"] for e in store.wakes("default/new")] == [made["id"]]
+    assert store.fire_due(100.0) == ["default/new"]

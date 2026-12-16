@@ -330,10 +330,20 @@ def test_scheduler_long_session_id(
 ) -> None:
     monkeypatch.setenv("SUBSPACE_DATA_DIR", str(tmp_path))
     key = s.session_key("a" * 64, ":" * 128)
-    callback_id = scheduler.schedule(key, 0.0)
-    assert [e["id"] for e in scheduler.pending(key)] == [callback_id]
-    scheduler.delete(key, callback_id)
-    assert scheduler.pending(key) == []
+    store = scheduler.WakeStore()
+    entry = store.create(
+        key,
+        prompt="p",
+        schedule={"at": 5.0},
+        tz="UTC",
+        until=None,
+        next_at=5.0,
+        now=1.0,
+    )
+    store.load()
+    assert [e["id"] for e in store.wakes(key)] == [entry["id"]]
+    assert store.delete(key, entry["id"])
+    assert store.wakes(key) == []
 
 
 def test_scheduler_delete_ignores_ids_it_did_not_make(
@@ -343,11 +353,21 @@ def test_scheduler_delete_ignores_ids_it_did_not_make(
     victim = tmp_path / "sessions" / "victim.json"
     victim.parent.mkdir(parents=True)
     victim.write_text("{}")
-    callback_id = scheduler.schedule("ci/x", 0.0)
-    scheduler.delete("ci/x", "../../sessions/victim")
+    store = scheduler.WakeStore()
+    entry = store.create(
+        "ci/x",
+        prompt="p",
+        schedule={"at": 5.0},
+        tz="UTC",
+        until=None,
+        next_at=5.0,
+        now=1.0,
+    )
+    assert not store.delete("ci/x", "../../sessions/victim")
+    assert not store.ack("ci/x", "wake:../../sessions/victim:1")
     assert victim.exists()
-    scheduler.delete("ci/x", callback_id)
-    assert scheduler.pending("ci/x") == []
+    assert store.delete("ci/x", entry["id"])
+    assert store.wakes("ci/x") == []
 
 
 # --------------------------------------------------------------------------- #

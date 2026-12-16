@@ -10,7 +10,10 @@ session in that account, and exchange notifications. See
 ../docs/specs/2026-10-10-identity.md.
 
 It provides two capabilities:
-  - scheduled one-shot callbacks (proof-of-concept; ../lib/scheduler.py)
+  - scheduled wakes (../lib/scheduler.py, ../lib/cron.py): a prompt that a
+    session asks to get later, once or on a cron schedule. A due wake wakes an
+    offline session through its webhook. See
+    ../docs/specs/2026-12-15-scheduled-wakes.md.
   - GitHub PR monitoring (../lib/pr_monitor.py): polls subscribed PRs for checks,
     reviews, comments and mergeability, and pushes rich notifications. Polling
     cadence backs off but is capped during business hours (../lib/pr_schedule.py).
@@ -68,6 +71,7 @@ from websockets.exceptions import ConnectionClosed
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 import accounts  # noqa: E402
+import cron  # noqa: E402
 import forgejo_client  # noqa: E402
 import github_client  # noqa: E402
 import messaging  # noqa: E402
@@ -82,8 +86,6 @@ import settings  # noqa: E402
 import storage  # noqa: E402
 import wake  # noqa: E402
 
-# A scheduled callback this far past due was held while nothing was connected.
-RECOVERED_THRESHOLD_SECONDS = 30
 # consecutive-no-update level that forces ~max (8h) backoff after an auth failure.
 AUTH_BACKOFF_LEVEL = 14
 # How long an unsubscribed (subscriber-less, non-terminal) tracker is kept warm
@@ -100,6 +102,8 @@ MAX_BODY_BYTES = 16 * 1024
 MAX_TOPIC_CHARS = 200
 # The longest reopen reason on a dm, in characters.
 MAX_REOPEN_CHARS = 200
+# The longest prompt of a scheduled wake, in characters.
+MAX_WAKE_PROMPT_CHARS = 4000
 # How often to check the accounts file for changes and credentials for expiry.
 ACCOUNTS_CHECK_SECONDS = 5.0
 # A connect starts an accounts check only if the last check ended at least this
@@ -202,6 +206,13 @@ POST_BUCKETS: dict[str, tuple[float, float]] = {}
 # session key -> the task that sends that session's webhook wake-ups, and the
 # event that makes the task check again.
 WAKE_TASKS: dict[str, tuple[asyncio.Task, asyncio.Event]] = {}
+# Scheduled wakes of all sessions. _load_state() reads them from disk.
+WAKES = scheduler.WakeStore()
+# Set to make the wake timer look at the soonest fire again. Set in main().
+WAKE_TIMER: asyncio.Event | None = None
+# session key -> (time of the last try, tries, time of the next try) for the
+# scheduled wakes that no webhook POST accepted. A connect resets it.
+WAKE_RETRIES: dict[str, tuple[float, int, float]] = {}
 # How long to wait for a webhook to answer.
 WAKE_TIMEOUT_SECONDS = 10.0
 # How long whoami waits for the first delivery pass of a session.
@@ -392,35 +403,199 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# --------------------------------------------------------------------------- #
+# scheduled wakes (see docs/specs/2026-12-15-scheduled-wakes.md)
+# --------------------------------------------------------------------------- #
+
+
 def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# --------------------------------------------------------------------------- #
-# scheduled one-shot callbacks (proof-of-concept feature)
-# --------------------------------------------------------------------------- #
+def _local_iso(epoch: float, tz: str) -> str:
+    """``epoch`` as an ISO 8601 time to the minute in zone ``tz``."""
+    try:
+        zone = cron.zone(tz)
+    except ValueError:
+        zone = timezone.utc
+    return datetime.fromtimestamp(epoch, zone).isoformat(timespec="minutes")
 
 
-def _build_callback_notification(
-    entry: dict, key: str, now: float
-) -> tuple[str, dict[str, str]]:
-    due = float(entry.get("due_at", now))
-    created_for = sessions.split_key(str(entry.get("session_id", "")))[1] or "?"
-    late = int(now - due)
-    recovered = (
-        " (recovered after restart)" if late >= RECOVERED_THRESHOLD_SECONDS else ""
-    )
-    content = (
-        f"Scheduled notification fired{recovered}. callback_id={entry.get('id')} "
-        f"session_id={sessions.split_key(key)[1]} (scheduled for {created_for}) "
-        f"due_at={_iso(due)} now={_iso(now)} late_by={late}s"
-    )
-    meta = {
-        "severity": "info",
-        "kind": str(entry.get("kind", "scheduled")),
-        "callback_id": str(entry.get("id", "")),
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 120:
+        return f"{seconds} s"
+    if seconds < 7200:
+        return f"{seconds // 60} min"
+    if seconds < 2 * 86400:
+        return f"{seconds // 3600} h"
+    return f"{seconds // 86400} days"
+
+
+def _wake_schedule_text(entry: dict) -> str:
+    tz = str(entry.get("tz") or scheduler.UTC)
+    if scheduler.is_recurring(entry):
+        return f'cron "{entry["schedule"]["cron"]}", {tz}'
+    return f"one-shot, {tz}"
+
+
+def _build_wake_notification(entry: dict, now: float) -> dict:
+    """The NOTIFY frame for the wake's pending occurrence. The text says that
+    the session set the wake, so that the agent reads the prompt as its own
+    instruction and not as an event from outside."""
+    pending = entry["pending"]
+    tz = str(entry.get("tz") or scheduler.UTC)
+    due = float(pending["due_at"])
+    late = max(0, int(now - due))
+    missed = int(pending.get("missed", 0))
+    created = _local_iso(float(entry.get("created_at", due)), tz)[:10]
+    lines = [
+        f"Scheduled wake {entry['id']} that you set on {created} "
+        f"({_wake_schedule_text(entry)}). Due {_local_iso(due, tz)}, "
+        f"{_duration(late)} late."
+    ]
+    if missed:
+        lines.append(
+            f"{missed} earlier fire(s) were not acknowledged in time and are "
+            "merged into this one."
+        )
+    next_at = entry.get("next_at")
+    if next_at is not None:
+        lines.append(f"Next: {_local_iso(float(next_at), tz)}.")
+    elif scheduler.is_recurring(entry):
+        lines.append("This was the last fire.")
+    prompt = str(entry.get("prompt") or "")
+    if not prompt:
+        prompt = "(no prompt: a test wake from schedule_test_notification)"
+    meta: dict[str, object] = {
+        "severity": "high",
+        "kind": "wake",
+        "wake_id": entry["id"],
+        "due_at": due,
+        "late_by": late,
+        "missed": missed,
     }
-    return content, meta
+    if next_at is not None:
+        meta["next_at"] = float(next_at)
+    return {
+        "type": proto.NOTIFY,
+        "id": scheduler.notify_id(entry),
+        "content": " ".join(lines) + "\n\n" + prompt,
+        "meta": meta,
+    }
+
+
+def _wake_info(entry: dict) -> dict:
+    """A wake as the wake_list reply gives it (proto.WakeInfo)."""
+    info: dict[str, object] = {
+        "id": entry["id"],
+        "tz": str(entry.get("tz") or scheduler.UTC),
+        "next_at": entry.get("next_at"),
+        "until": entry.get("until"),
+        "fires": int(entry.get("fires", 0)),
+        "created_at": float(entry.get("created_at", 0.0)),
+        "prompt": str(entry.get("prompt") or ""),
+        "pending": entry.get("pending") is not None,
+    }
+    info.update(entry["schedule"])
+    return info
+
+
+def _schedule_wake_timer() -> None:
+    """Make the wake timer look at the soonest fire again."""
+    if WAKE_TIMER is not None:
+        WAKE_TIMER.set()
+
+
+async def _wake_timer_loop() -> None:
+    """Fire the wakes that are due, then sleep until the soonest next fire.
+    At start, this fires each wake that came due while the core was down,
+    once."""
+    assert WAKE_TIMER is not None
+    while True:
+        WAKE_TIMER.clear()
+        try:
+            for key in WAKES.fire_due(time.time()):
+                _wake(key)
+        except Exception as exc:  # noqa: BLE001 - the timer must keep running
+            print(f"subspace: wake timer failed: {exc!r}", file=sys.stderr)
+        due = WAKES.next_due()
+        timeout = None if due is None else max(0.0, due - time.time())
+        try:
+            await asyncio.wait_for(WAKE_TIMER.wait(), timeout)
+        except TimeoutError:
+            pass
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _parse_wake_request(msg: dict, account: accounts.Account, now: float) -> dict:
+    """The schedule arguments of WakeStore.create from a wake_create frame.
+    Raises RequestError."""
+    prompt = msg.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise RequestError("prompt must be a non-empty string")
+    if len(prompt) > MAX_WAKE_PROMPT_CHARS:
+        raise RequestError(f"prompt is longer than {MAX_WAKE_PROMPT_CHARS} characters")
+    given = [n for n in ("at", "delay_seconds", "cron") if msg.get(n) is not None]
+    if len(given) != 1:
+        raise RequestError("give exactly one of at, delay_seconds and cron")
+    tz = msg.get("tz") or scheduler.UTC
+    try:
+        zone = cron.zone(tz)
+    except ValueError as exc:
+        raise RequestError(
+            f"{exc}; give an IANA zone name, such as America/Toronto"
+        ) from None
+    until = msg.get("until")
+    if until is not None:
+        if given[0] != "cron":
+            raise RequestError("until is only for a cron")
+        if not _is_number(until):
+            raise RequestError("until must be an epoch time")
+        until = float(until)
+    if given[0] == "at":
+        at = msg["at"]
+        if not _is_number(at):
+            raise RequestError("at must be an epoch time")
+        if float(at) <= now:
+            raise RequestError(f"at {_local_iso(float(at), tz)} is in the past")
+        at = float(at)
+        return {"schedule": {"at": at}, "tz": tz, "until": None, "next_at": at}
+    if given[0] == "delay_seconds":
+        delay = msg["delay_seconds"]
+        if not isinstance(delay, int) or isinstance(delay, bool) or delay < 1:
+            raise RequestError("delay_seconds must be an integer >= 1")
+        at = now + delay
+        return {"schedule": {"at": at}, "tz": tz, "until": None, "next_at": at}
+    try:
+        expr = cron.parse(msg["cron"])
+    except cron.CronError as exc:
+        raise RequestError(f"cron does not parse: {exc}") from None
+    next_at = cron.next_fire(expr, zone, now)
+    if next_at is None:
+        raise RequestError(f'cron "{expr.expr}" never matches a date')
+    if until is not None and next_at > until:
+        raise RequestError(
+            f"until {_local_iso(until, tz)} is before the first fire, "
+            f"{_local_iso(next_at, tz)}"
+        )
+    floor = account.min_wake_period_seconds
+    if floor > 0:
+        gap = cron.shortest_gap(expr, zone, now, floor=floor)
+        if gap is not None and gap < floor:
+            raise RequestError(
+                f'cron "{expr.expr}" fires {_duration(gap)} apart, and this '
+                f"account allows at least {_duration(floor)} between fires"
+            )
+    return {
+        "schedule": {"cron": expr.expr},
+        "tz": tz,
+        "until": until,
+        "next_at": next_at,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -605,6 +780,7 @@ async def _attach(conn: Connection, key: str, session_id: str) -> None:
     conn.inflight.clear()
     conn.topic_truncations.clear()
     conn.delivered.clear()
+    WAKE_RETRIES.pop(key, None)
     SESSIONS.ensure(key, now)
     SESSIONS.touch(key, now, persist=True)
     for tracker in TRACKERS.values():
@@ -667,50 +843,29 @@ def _enforce_scopes() -> None:
                 _unsubscribe(tracker, key)
 
 
-def _next_callback_timeout(key: str, now: float) -> float | None:
-    """Seconds until this session's soonest not-yet-due scheduled callback, so the
-    loop can sleep until it comes due; None if none are pending (wait for a wake)."""
-    upcoming = [float(e.get("due_at", 0.0)) - now for e in scheduler.pending(key)]
-    future = [d for d in upcoming if d > 0]
-    return min(future) if future else None
-
-
 async def _dispatch_loop(conn: Connection) -> None:
-    """Deliver undelivered notifications (callbacks, PR events, messages) to the
-    session that this connection is attached to.
+    """Deliver undelivered notifications (scheduled wakes, PR events, messages)
+    to the session that this connection is attached to.
 
-    Event-driven: each pass delivers everything currently deliverable, then blocks
-    on the wake event until either new content arrives (_wake) or the soonest
-    not-yet-due scheduled callback comes due. Idle with nothing pending costs zero CPU."""
+    Event-driven: each pass delivers everything currently deliverable, then
+    blocks on the wake event until new content arrives (_wake; the wake timer
+    calls it when a scheduled wake fires). Idle with nothing pending costs zero
+    CPU."""
     while True:
         key = conn.session_key
-        timeout: float | None = None
         account = _scope(key) if key else None
         try:
             if key and account is not None:
-                now = time.time()
-                due = (
-                    scheduler.due_callbacks(key, now)
-                    if "schedule" in account.permissions
-                    else []
-                )
+                due = WAKES.pending(key) if "schedule" in account.permissions else []
                 for entry in due:
-                    callback_id = str(entry.get("id", ""))
-                    if callback_id and callback_id not in conn.inflight:
-                        content, meta = _build_callback_notification(entry, key, now)
-                        if not await _send_notify(
-                            conn,
-                            key,
-                            {
-                                "type": proto.NOTIFY,
-                                "id": callback_id,
-                                "content": content,
-                                "meta": meta,
-                            },
-                        ):
-                            return
-                        _check_attached(conn, key)
-                        conn.inflight.add(callback_id)
+                    nid = scheduler.notify_id(entry)
+                    if nid in conn.inflight:
+                        continue
+                    payload = _build_wake_notification(entry, time.time())
+                    if not await _send_notify(conn, key, payload):
+                        return
+                    _check_attached(conn, key)
+                    conn.inflight.add(nid)
                 for tracker in list(TRACKERS.values()):
                     if (
                         key not in tracker.subscribers
@@ -767,40 +922,98 @@ async def _dispatch_loop(conn: Connection) -> None:
                         conn.inflight.add(nid)
                 if not await _deliver_messages(conn, key):
                     return
-                if "schedule" in account.permissions:
-                    timeout = _next_callback_timeout(key, now)
         except _SessionChanged:
             continue
         conn.delivered.set()
-        try:
-            await asyncio.wait_for(conn.wake.wait(), timeout)
-        except asyncio.TimeoutError:
-            pass
+        await conn.wake.wait()
         conn.wake.clear()
 
 
+async def _handle_wake_create(websocket, conn: Connection, msg: dict) -> None:
+    key = _session_key_for(conn, msg)
+    if key is None:
+        raise RequestError("no session id")
+    account = conn.account
+    assert account is not None  # _handle_frame checked it
+    if (err := _limit_error(conn, key, "wakes")) is not None:
+        raise RequestError(err)
+    now = time.time()
+    args = _parse_wake_request(msg, account, now)
+    entry = WAKES.create(key, prompt=msg["prompt"], now=now, **args)
+    _schedule_wake_timer()
+    await _send(
+        websocket,
+        proto.WAKE_CREATED,
+        msg,
+        id=entry["id"],
+        next_at=entry["next_at"],
+        tz=entry["tz"],
+        wakeable=_webhook_for(key) is not None,
+    )
+
+
+async def _handle_wake_list(websocket, conn: Connection, msg: dict) -> None:
+    key = _session_key_for(conn, msg)
+    wakes = [_wake_info(e) for e in WAKES.wakes(key)] if key else []
+    await _send(websocket, proto.WAKE_LIST_RESULT, msg, wakes=wakes)
+
+
+async def _handle_wake_delete(websocket, conn: Connection, msg: dict) -> None:
+    key = _session_key_for(conn, msg)
+    if key is None:
+        raise RequestError("no session id")
+    wake_id = msg.get("id")
+    if not isinstance(wake_id, str) or not scheduler.WAKE_ID_RE.match(wake_id):
+        raise RequestError("id must be a wake id from wake_list")
+    deleted = WAKES.delete(key, wake_id)
+    await _send(websocket, proto.WAKE_DELETED, msg, id=wake_id, deleted=deleted)
+
+
 async def _handle_schedule(websocket, conn: Connection, msg: dict) -> None:
+    """The deprecated schedule frame of old relays: a one-shot wake with an
+    empty prompt."""
     key = _session_key_for(conn, msg)
     if key is None:
         await _send(websocket, proto.ERROR, msg, error="no session id")
         return
-    if (err := _limit_error(conn, key, "callbacks")) is not None:
+    if (err := _limit_error(conn, key, "wakes")) is not None:
         await _send(websocket, proto.ERROR, msg, error=err)
         return
-    delay = max(0, int(msg.get("delay_seconds", 300)))
-    callback_id = scheduler.schedule(
-        key, time.time() + delay, kind=str(msg.get("kind", "scheduled"))
+    try:
+        delay = max(0, int(msg.get("delay_seconds", 300)))
+    except (TypeError, ValueError):
+        delay = 300
+    now = time.time()
+    entry = WAKES.create(
+        key,
+        prompt="",
+        schedule={"at": now + delay},
+        tz=scheduler.UTC,
+        until=None,
+        next_at=now + delay,
+        now=now,
     )
-    _wake(key)  # let the dispatch loop schedule its wake for the new due time
-    await _send(
-        websocket, proto.SCHEDULED, msg, id=callback_id, due_at=time.time() + delay
-    )
+    _schedule_wake_timer()
+    await _send(websocket, proto.SCHEDULED, msg, id=entry["id"], due_at=now + delay)
+
+
+def _legacy_list_items(key: str | None) -> list[dict]:
+    """The deprecated list frame's items: one for each wake."""
+    items = []
+    for entry in WAKES.wakes(key) if key else []:
+        pending = entry.get("pending")
+        due = pending["due_at"] if pending is not None else entry.get("next_at")
+        items.append({"id": entry["id"], "due_at": due, "kind": "scheduled"})
+    return items
 
 
 # Frame type -> the account permission that it needs. Other frames need none.
 _FRAME_PERMISSIONS: dict[str, str] = {
     proto.SCHEDULE: "schedule",
     proto.LIST: "schedule",
+    proto.WAKE_CREATE: "schedule",
+    proto.WAKE_LIST: "schedule",
+    proto.WAKE_DELETE: "schedule",
     proto.SUBSCRIBE_PR: "pr",
     proto.UNSUBSCRIBE_PR: "pr",
     proto.REFRESH_PR: "pr",
@@ -899,19 +1112,16 @@ async def _dispatch_frame(conn: Connection, msg: dict, kind: object) -> None:
 
     elif kind == proto.LIST:
         key = _session_key_for(conn, msg)
-        items = (
-            [
-                {
-                    "id": e.get("id"),
-                    "due_at": e.get("due_at"),
-                    "kind": e.get("kind"),
-                }
-                for e in scheduler.pending(key)
-            ]
-            if key
-            else []
-        )
-        await _send(websocket, proto.LIST_RESULT, msg, items=items)
+        await _send(websocket, proto.LIST_RESULT, msg, items=_legacy_list_items(key))
+
+    elif kind == proto.WAKE_CREATE:
+        await _handle_wake_create(websocket, conn, msg)
+
+    elif kind == proto.WAKE_LIST:
+        await _handle_wake_list(websocket, conn, msg)
+
+    elif kind == proto.WAKE_DELETE:
+        await _handle_wake_delete(websocket, conn, msg)
 
     elif kind == proto.SUBSCRIBE_PR:
         await _handle_subscribe(websocket, conn, msg)
@@ -1104,7 +1314,7 @@ def _move_limit_error(conn: Connection, old: str, new: str) -> str | None:
         "pr_subscriptions": sum(
             1 for t in TRACKERS.values() if not both.isdisjoint(t.subscribers)
         ),
-        "callbacks": len(scheduler.pending(old)) + len(scheduler.pending(new)),
+        "wakes": WAKES.count(old) + WAKES.count(new),
     }
     for limit, count in used.items():
         value: int | None = getattr(account.limits, limit)
@@ -1142,6 +1352,7 @@ async def _handle_move_session(websocket, conn: Connection, msg: dict) -> None:
         "topics": 0,
         "pr_subscriptions": 0,
         "callbacks": 0,
+        "wakes": 0,
         "handle": "",
     }
     source = SESSIONS.get(old)
@@ -1183,14 +1394,19 @@ async def _handle_move_session(websocket, conn: Connection, msg: dict) -> None:
         if pr_monitor.rekey_subscriber(tracker, old, new):
             trackers += 1
             tracker.wake.set()
-    callbacks = scheduler.move_session(old, new)
+    wakes = WAKES.move_session(old, new)
+    WAKE_RETRIES.pop(old, None)
     handle = SESSIONS.move(old, new, time.time())
     counts.update(
-        topics=topics, pr_subscriptions=trackers, callbacks=callbacks, handle=handle
+        topics=topics,
+        pr_subscriptions=trackers,
+        callbacks=wakes,
+        wakes=wakes,
+        handle=handle,
     )
     print(
         f"subspace: moved session {old} to {new}: {topics} topics, {trackers} PR "
-        f"subscriptions, {callbacks} callbacks, handle {handle or '-'}",
+        f"subscriptions, {wakes} wakes, handle {handle or '-'}",
         file=sys.stderr,
     )
     for other in list(CONNECTIONS.get(old, ())):
@@ -1216,6 +1432,8 @@ async def _handle_whoami(conn: Connection, msg: dict) -> None:
         name: getattr(account.limits, name)
         for name in accounts.Limits.__dataclass_fields__
     }
+    # The old name of the wakes limit, for clients of protocol 1.9 and older.
+    limits["callbacks"] = account.limits.wakes
     await _send(
         conn.ws,
         proto.WHOAMI_RESULT,
@@ -1280,8 +1498,8 @@ def _handle_ack(conn: Connection, msg: dict) -> None:
             topic.acked.setdefault(key, set()).add(nid)
             conn.inflight.discard(nid)
             message_topic.save_subscriber(settings.data_dir(), topic, key)
-    else:
-        scheduler.delete(key, nid)
+    elif nid.startswith("wake:"):
+        WAKES.ack(key, nid)
         conn.inflight.discard(nid)
 
 
@@ -1758,6 +1976,15 @@ def _wake_items(key: str, after: int) -> list[tuple[int, dict]]:
     return found
 
 
+def _scheduled_wake_items(key: str) -> list[dict]:
+    """The session's scheduled wakes with an occurrence that no webhook POST
+    accepted. None if the account lost the schedule permission."""
+    account = _scope(key)
+    if account is None or "schedule" not in account.permissions:
+        return []
+    return [e for e in WAKES.pending(key) if not e["pending"].get("woken")]
+
+
 def _poke_webhook(key: str) -> None:
     """Make the session's wake task check whether a wake is due. Start the task
     if the session has a webhook and no task runs."""
@@ -1782,28 +2009,44 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
                 return
             account, webhook = target
             items = _wake_items(key, record.wake_covered)
+            scheduled = _scheduled_wake_items(key)
             # A request to reopen does not wait out the cooldown: the refusal
             # that it answers usually started one.
             reopening = _reopen_request(items) is not None
-            due = wake.due_at(
-                live=_live(key),
-                has_new=bool(items),
-                last_seen=record.last_seen,
-                sent_at=record.wake_sent_at,
-                grace=webhook.grace_seconds,
-                cooldown=0.0 if reopening else webhook.cooldown_seconds,
-                started_at=STARTED_AT,
-            )
-            if due is None:
+            retry = WAKE_RETRIES.get(key)
+            dues = [
+                due
+                for due in (
+                    wake.due_at(
+                        live=_live(key),
+                        has_new=bool(items),
+                        last_seen=record.last_seen,
+                        sent_at=record.wake_sent_at,
+                        grace=webhook.grace_seconds,
+                        cooldown=0.0 if reopening else webhook.cooldown_seconds,
+                        started_at=STARTED_AT,
+                    ),
+                    wake.scheduled_due_at(
+                        live=_live(key),
+                        has_due=bool(scheduled),
+                        last_seen=record.last_seen,
+                        grace=webhook.grace_seconds,
+                        retry_at=retry[2] if retry is not None else 0.0,
+                        started_at=STARTED_AT,
+                    ),
+                )
+                if due is not None
+            ]
+            if not dues:
                 return
-            delay = due - time.time()
+            delay = min(dues) - time.time()
             if delay > 0:
                 try:
                     await asyncio.wait_for(event.wait(), delay)
                 except TimeoutError:
                     pass
                 continue
-            await _send_wake(key, account, webhook, items)
+            await _send_wake(key, account, webhook, items, scheduled)
     except Exception as exc:  # noqa: BLE001 - log; the next poke starts a new task
         # Only the type: the message of an HTTP client error can hold the key.
         print(
@@ -1820,11 +2063,19 @@ async def _send_wake(
     account: accounts.Account,
     webhook: accounts.Webhook,
     items: list[tuple[int, dict]],
+    scheduled: list[dict] | None = None,
 ) -> None:
-    """POST one wake, and try again as the rules allow. Then record what the
-    wake covered. Stop if the session connects in the meantime: it then gets
-    its messages, and the next disconnect starts the rules again."""
+    """POST one wake for the messages ``items`` and the scheduled wakes
+    ``scheduled``, and try again as the rules allow. Then record what the wake
+    covered. Stop if the session connects in the meantime: it then gets its
+    messages and wakes, and the next disconnect starts the rules again.
+
+    A scheduled wake that no POST accepted is tried again later, with a
+    longer delay each time (see wake.scheduled_retry_delay)."""
+    scheduled = scheduled or []
     started = time.time()
+    accepted = False
+    covered: list[tuple[str, float]] = []
     for delay in (0.0, *_wake_retry_delays()):
         if delay:
             await asyncio.sleep(delay)
@@ -1844,18 +2095,28 @@ async def _send_wake(
             f"{httpx.URL(url).host})"
         )
         if delay:
-            # Messages can have been acked or added during the delay.
+            # Messages and wakes can have been acked or added during the delay.
             items = _wake_items(key, record.wake_covered)
-            if not items:
+            scheduled = _scheduled_wake_items(key)
+            if not items and not scheduled:
                 return
+        # The occurrences that this POST is for. A fire during the POST makes
+        # a new one, which needs its own wake.
+        covered = [(e["id"], float(e["pending"]["due_at"])) for e in scheduled]
         body = wake.body(
             account.id,
             session_id,
             record.handle,
             record.harness,
-            [item for _, item in items],
+            [
+                *(wake.scheduled_item(wake_id, due) for wake_id, due in covered),
+                *(item for _, item in items),
+            ],
         )
-        if (reopen := _reopen_request(items)) is not None:
+        if scheduled:
+            # A session wakes for its own wake also when it is done.
+            body["reopen"] = wake.scheduled_reopen(scheduled[0]["id"], session_id)
+        elif (reopen := _reopen_request(items)) is not None:
             body["reopen"] = reopen
         try:
             bearer = webhook.bearer_key()
@@ -1871,9 +2132,11 @@ async def _send_wake(
             break
         if status is not None and 200 <= status < 300:
             print(
-                f"subspace: woke {where} for {body['pending']} message(s){suffix}",
+                f"subspace: woke {where} for {len(scheduled)} wake(s) and "
+                f"{len(items)} message(s){suffix}",
                 file=sys.stderr,
             )
+            accepted = True
             break
         print(
             f"subspace: wake of {where} failed: {status or 'no response'}{suffix}",
@@ -1886,8 +2149,20 @@ async def _send_wake(
         # The time before the first attempt: a connect during the POST then
         # counts as a connect after the wake.
         record.wake_sent_at = started
-        record.wake_covered = max(record.wake_covered, max(o for o, _ in items))
+        if items:
+            record.wake_covered = max(record.wake_covered, max(o for o, _ in items))
         SESSIONS.persist(record)
+    if not scheduled:
+        return
+    if accepted:
+        WAKES.mark_woken(key, covered)
+        WAKE_RETRIES.pop(key, None)
+    else:
+        tries = WAKE_RETRIES.get(key, (0.0, 0, 0.0))[1] + 1
+        retry_at = time.time() + wake.scheduled_retry_delay(
+            tries, webhook.cooldown_seconds
+        )
+        WAKE_RETRIES[key] = (started, tries, retry_at)
 
 
 async def _post_webhook(url: str, bearer: str, body: dict) -> tuple[int | None, bytes]:
@@ -2309,8 +2584,8 @@ def _limit_error(conn: Connection, key: str, limit: str) -> str | None:
         )
     elif limit == "pr_subscriptions":
         used = sum(1 for t in TRACKERS.values() if key in t.subscribers)
-    elif limit == "callbacks":
-        used = len(scheduler.pending(key))
+    elif limit == "wakes":
+        used = WAKES.count(key)
     else:
         raise ValueError(f"unknown limit {limit!r}")
     if used >= value:
@@ -2910,15 +3185,25 @@ async def _reaper_loop() -> None:
 
 def _reap_expired_sessions(now: float) -> list[str]:
     """Remove sessions that have had no connection for the session TTL: their
-    handle, topic memberships, PR subscriptions, and callbacks. Returns the keys
-    removed."""
-    removed = SESSIONS.expired(now, _session_ttl_seconds(), _live)
-    for key in removed:
+    handle, topic memberships, PR subscriptions, and scheduled wakes. Returns
+    the keys removed.
+
+    A session with a wake that fires again does not expire. Else the TTL
+    counts from the later of its last connection and the last fire that it
+    did not ack."""
+    ttl = _session_ttl_seconds()
+    removed = []
+    for key in SESSIONS.expired(now, ttl, _live):
+        last_fire = WAKES.last_fire(key)
+        if last_fire is None or now - last_fire < ttl:
+            continue
         _leave_all_topics(key)
         for tracker in list(TRACKERS.values()):
             _unsubscribe(tracker, key)
-        scheduler.delete_session(key)
+        WAKES.delete_session(key)
+        WAKE_RETRIES.pop(key, None)
         SESSIONS.remove(key)
+        removed.append(key)
     return removed
 
 
@@ -3118,7 +3403,7 @@ class _ProbeHandshakeFilter(logging.Filter):
 def _load_state() -> None:
     """Migrate the data directory if needed, then load accounts, sessions, and
     message topics."""
-    global ACCOUNTS, SESSIONS, TOPICS, _NEXT_ORDINAL
+    global ACCOUNTS, SESSIONS, TOPICS, WAKES, _NEXT_ORDINAL
     data_dir = settings.data_dir()
     default_id = accounts.default_account_id()
     migrate_identity.migrate(data_dir, default_id)
@@ -3127,11 +3412,13 @@ def _load_state() -> None:
     )
     SESSIONS = sessions.SessionRegistry(data_dir)
     TOPICS = {topic.key: topic for topic in message_topic.load_all_topics(data_dir)}
+    WAKES = scheduler.WakeStore()
+    WAKES.load()
     _NEXT_ORDINAL = _init_next_ordinal()
 
 
 async def main() -> None:
-    global GH, FJ, FJ_INSTANCES, TOKEN
+    global GH, FJ, FJ_INSTANCES, TOKEN, WAKE_TIMER
     TOKEN = settings.token()  # auto-creates <SUBSPACE_DATA_DIR>/token if needed
     _load_state()
     GH = github_client.GitHubClient()
@@ -3158,6 +3445,8 @@ async def main() -> None:
     _enforce_scopes()
     for record in SESSIONS.records():
         _poke_webhook(record.key)
+    WAKE_TIMER = asyncio.Event()
+    asyncio.create_task(_wake_timer_loop())
     asyncio.create_task(_reaper_loop())
     asyncio.create_task(_credential_check_loop())
 

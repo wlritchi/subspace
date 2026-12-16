@@ -43,8 +43,8 @@ def test_identical_is_patch() -> None:
 def test_docstring_change_is_patch() -> None:
     report = _compare(
         _edit(
-            '"""Reply: ``scheduled``."""',
-            '"""Schedule a callback. Reply: ``scheduled``."""',
+            '"""List this session\'s scheduled wakes. Reply: ``wake_list_result``."""',
+            '"""List the scheduled wakes. Reply: ``wake_list_result``."""',
         )
     )
     assert report.bump == "patch"
@@ -178,6 +178,25 @@ def test_open_does_not_loosen_what_the_server_accepts() -> None:
         "post.intent: the sender may send 'question'" in line
         for line in report.breaking
     )
+
+
+def test_scheduled_wakes_are_a_minor_change() -> None:
+    # protocol-v1.9.0 is the last version without the wake frames.
+    tag = "protocol-v1.9.0"
+    found = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if found.returncode != 0:
+        pytest.skip(f"no {tag} tag in this clone")
+    old = compat.load(compat.git_source(tag), "protocol_v1_9_0")
+    new = compat.load(SOURCE, "protocol_wakes")
+    report = compat.compare(old, new)
+    assert report.breaking == []
+    assert report.bump == "minor"
+    assert any("WakeCreate: added" in line for line in report.changed)
 
 
 def test_cli_compares_git_refs() -> None:

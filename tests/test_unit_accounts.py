@@ -124,7 +124,7 @@ def test_default_account_entry_keeps_builtin_values(tmp_path: Path) -> None:
         posts_per_minute=None,
         channels=None,
         pr_subscriptions=None,
-        callbacks=None,
+        wakes=None,
     )
     assert default.webhook("anyone") is not None
 
@@ -1041,13 +1041,39 @@ def test_cap_severity() -> None:
 
 def test_limits_parse() -> None:
     accounts = a.parse(
-        '[[account]]\nid = "ci"\n[account.limits]\nposts_per_minute = 5\ncallbacks = 2\n',
+        '[[account]]\nid = "ci"\n[account.limits]\nposts_per_minute = 5\nwakes = 2\n',
         "default",
     )
     limits = accounts["ci"].limits
-    assert limits.posts_per_minute == 5 and limits.callbacks == 2
+    assert limits.posts_per_minute == 5 and limits.wakes == 2
     assert limits.channels == 10 and limits.pr_subscriptions == 0
     assert limits.sessions == 20
+
+
+def test_callbacks_limit_is_read_as_wakes(capsys: pytest.CaptureFixture[str]) -> None:
+    accounts = a.parse(
+        '[[account]]\nid = "ci"\n[account.limits]\ncallbacks = 3\n', "default"
+    )
+    assert accounts["ci"].limits.wakes == 3
+    assert "callbacks is read as wakes" in capsys.readouterr().err
+    with pytest.raises(a.AccountsError, match="not both"):
+        a.parse(
+            '[[account]]\nid = "ci"\n[account.limits]\ncallbacks = 3\nwakes = 1\n',
+            "default",
+        )
+
+
+def test_min_wake_period() -> None:
+    accounts = a.parse(
+        '[[account]]\nid = "ci"\n'
+        '[[account]]\nid = "fast"\nmin_wake_period_seconds = 60\n',
+        "default",
+    )
+    assert accounts["ci"].min_wake_period_seconds == 3600.0
+    assert accounts["default"].min_wake_period_seconds == 3600.0
+    assert accounts["fast"].min_wake_period_seconds == 60.0
+    with pytest.raises(a.AccountsError, match="min_wake_period_seconds"):
+        a.parse('[[account]]\nid = "ci"\nmin_wake_period_seconds = -1\n', "default")
 
 
 def test_default_account_id_env(monkeypatch: pytest.MonkeyPatch) -> None:

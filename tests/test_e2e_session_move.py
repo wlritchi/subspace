@@ -30,6 +30,7 @@ id = "lim"
 permissions = ["schedule"]
 
 [account.limits]
+# The old name of the wakes limit, still read for one release.
 callbacks = 1
 
 [[account.credential]]
@@ -69,12 +70,15 @@ def test_move_carries_state(port: int) -> None:
         assert reply["type"] == proto.CHANNEL_JOINED, reply
         reply = await old.request(
             {
-                "type": proto.SCHEDULE,
+                "type": proto.WAKE_CREATE,
                 "session_id": "mv1-old",
-                "delay_seconds": 3600,
+                "prompt": "look again",
+                "cron": "0 9 * * *",
+                "tz": "America/Toronto",
             }
         )
-        assert reply["type"] == proto.SCHEDULED, reply
+        assert reply["type"] == proto.WAKE_CREATED, reply
+        wake_id = reply["id"]
         await old.close()
         # Sent while no process has the conversation.
         reply = await sender.request(
@@ -87,8 +91,11 @@ def test_move_carries_state(port: int) -> None:
         reply = await _move(new, "mv1-new", "mv1-old")
         assert reply["type"] == proto.SESSION_MOVED, reply
         assert reply["topics"] == 2
-        assert reply["callbacks"] == 1
+        assert reply["wakes"] == reply["callbacks"] == 1
         assert reply["handle"] == "mv1-agent"
+        listed = await new.request({"type": proto.WAKE_LIST, "session_id": "mv1-new"})
+        assert [w["id"] for w in listed["wakes"]] == [wake_id]
+        assert listed["wakes"][0]["cron"] == "0 9 * * *"
         frame = await new.notify_of_kind("message")
         assert "while moving" in frame["content"]
         await new.ack(frame)
@@ -211,7 +218,7 @@ def test_move_respects_session_limits(port: int) -> None:
             clients.append(client)
         reply = await _move(clients[1], "mv4-b", "mv4-a")
         assert reply["type"] == proto.ERROR
-        assert "callbacks" in reply["error"]
+        assert "wakes" in reply["error"]
         reply = await clients[1].request({"type": proto.LIST, "session_id": "mv4-b"})
         assert len(reply["items"]) == 1
         for client in clients:

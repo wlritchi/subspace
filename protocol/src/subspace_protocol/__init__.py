@@ -92,6 +92,9 @@ REACT: Final = "react"
 MESSAGE_STATUS: Final = "message_status"
 WHOAMI: Final = "whoami"
 MOVE_SESSION: Final = "move_session"
+WAKE_CREATE: Final = "wake_create"
+WAKE_LIST: Final = "wake_list"
+WAKE_DELETE: Final = "wake_delete"
 
 # Server -> client
 NOTIFY: Final = "notify"
@@ -110,6 +113,9 @@ SUBSCRIPTION_LIST: Final = "subscription_list"
 MESSAGE_STATUS_RESULT: Final = "message_status_result"
 WHOAMI_RESULT: Final = "whoami_result"
 SESSION_MOVED: Final = "session_moved"
+WAKE_CREATED: Final = "wake_created"
+WAKE_LIST_RESULT: Final = "wake_list_result"
+WAKE_DELETED: Final = "wake_deleted"
 ERROR: Final = "error"
 
 # --------------------------------------------------------------------------- #
@@ -168,9 +174,31 @@ class Message(TypedDict):
 
 
 class ScheduledItem(TypedDict):
+    """Deprecated, with ``list``: see ``WakeInfo``."""
+
     id: str
     due_at: float
     kind: str
+
+
+class WakeInfo(TypedDict):
+    """A scheduled wake. Exactly one of ``at`` (one-shot) and ``cron``
+    (recurring) is present."""
+
+    id: str
+    at: NotRequired[float]
+    cron: NotRequired[str]
+    # The IANA zone that the wake's times are read in.
+    tz: str
+    # None after the last fire.
+    next_at: float | None
+    until: float | None
+    # Fires so far, missed fires included.
+    fires: int
+    created_at: float
+    prompt: str
+    # True if a fire is not acked yet.
+    pending: bool
 
 
 class PrSubscription(TypedDict):
@@ -211,11 +239,27 @@ class Reaction(TypedDict):
 
 
 class CallbackMeta(TypedDict):
-    """A scheduled callback fired. ``kind`` is the value the client scheduled."""
+    """Deprecated: the server now sends ``WakeMeta``, also for a ``schedule``
+    frame. A scheduled callback fired."""
 
     severity: Literal["info"]
     kind: str
     callback_id: str
+
+
+class WakeMeta(TypedDict):
+    """A scheduled wake of this session is due. The session made it, so the
+    client shows it whatever the threshold. ``missed`` counts the fires of a
+    recurring wake that were merged into this one because the earlier one was
+    not acked. ``next_at`` is absent after the last fire."""
+
+    severity: Literal["high"]
+    kind: Literal["wake"]
+    wake_id: str
+    due_at: float
+    late_by: int  # seconds
+    missed: int
+    next_at: NotRequired[float]
 
 
 class PrTruncatedMeta(TypedDict):
@@ -337,6 +381,7 @@ NotifyMeta = (
     | MultipleConnectionsMeta
     | HandleLostMeta
     | SessionMovedMeta
+    | WakeMeta
 )
 
 # --------------------------------------------------------------------------- #
@@ -372,7 +417,8 @@ class Ack(TypedDict):
 
 
 class Schedule(TypedDict):
-    """Reply: ``scheduled``."""
+    """Deprecated: use ``wake_create``. The server makes a one-shot wake with
+    an empty prompt. Reply: ``scheduled``."""
 
     type: Literal["schedule"]
     req_id: ReqId
@@ -382,7 +428,8 @@ class Schedule(TypedDict):
 
 
 class ListScheduled(TypedDict):
-    """List scheduled callbacks. Reply: ``list_result``."""
+    """Deprecated: use ``wake_list``. List scheduled callbacks. Reply:
+    ``list_result``."""
 
     type: Literal["list"]
     req_id: ReqId
@@ -646,8 +693,8 @@ class MoveSession(TypedDict):
     """The agent program moved the conversation of session ``from_session_id``
     to this session, which has a new id. Move the state of that session in this
     account to this session: its topic memberships with their unacked
-    messages, its handle, its PR subscriptions, its callbacks and its wake
-    state. Then detach its connections, each after a ``notify`` with
+    messages, its handle, its PR subscriptions, its scheduled wakes and its
+    wake state. Then detach its connections, each after a ``notify`` with
     ``SessionMovedMeta``. A later DM or mention for the old id goes to this
     session. Reply: ``session_moved``.
 
@@ -660,6 +707,42 @@ class MoveSession(TypedDict):
     req_id: ReqId
     session_id: str
     from_session_id: str
+
+
+class WakeCreate(TypedDict):
+    """Make a scheduled wake for this session. Exactly one of ``at``,
+    ``delay_seconds`` and ``cron`` is required; a time in the past is an
+    error. ``tz`` is an IANA zone name; with none, the server uses UTC. The
+    server reads ``cron`` in ``tz``. ``until`` is for a cron only: the wake
+    fires for the last time at or before it. Needs the ``schedule``
+    permission. Reply: ``wake_created``."""
+
+    type: Literal["wake_create"]
+    req_id: ReqId
+    session_id: str
+    prompt: str  # 1-4000 characters
+    at: NotRequired[float]  # epoch
+    delay_seconds: NotRequired[int]
+    cron: NotRequired[str]  # 5 fields: minute hour day-of-month month day-of-week
+    tz: NotRequired[str]
+    until: NotRequired[float]  # epoch
+
+
+class WakeList(TypedDict):
+    """List this session's scheduled wakes. Reply: ``wake_list_result``."""
+
+    type: Literal["wake_list"]
+    req_id: ReqId
+    session_id: str
+
+
+class WakeDelete(TypedDict):
+    """Remove a scheduled wake and its pending fire. Reply: ``wake_deleted``."""
+
+    type: Literal["wake_delete"]
+    req_id: ReqId
+    session_id: str
+    id: str
 
 
 ClientFrame = (
@@ -691,6 +774,9 @@ ClientFrame = (
     | MessageStatus
     | Whoami
     | MoveSession
+    | WakeCreate
+    | WakeList
+    | WakeDelete
 )
 
 # --------------------------------------------------------------------------- #
@@ -834,7 +920,9 @@ class AccountLimits(TypedDict):
     posts_per_minute: int | None
     channels: int | None
     pr_subscriptions: int | None
+    # Deprecated: the same as wakes.
     callbacks: int | None
+    wakes: NotRequired[int | None]
 
 
 class WhoamiResult(TypedDict):
@@ -864,8 +952,34 @@ class SessionMoved(TypedDict):
     req_id: ReqId
     topics: int
     pr_subscriptions: int
+    # Deprecated: the same as wakes.
     callbacks: int
     handle: str  # the handle that moved, or ""
+    wakes: NotRequired[int]
+
+
+class WakeCreated(TypedDict):
+    type: Literal["wake_created"]
+    req_id: ReqId
+    id: str
+    next_at: float
+    tz: str  # the zone used: the request's, else "UTC"
+    # The session has a webhook, so a due wake can start it while it is
+    # offline. If false, the wake reaches it when it next connects.
+    wakeable: bool
+
+
+class WakeListResult(TypedDict):
+    type: Literal["wake_list_result"]
+    req_id: ReqId
+    wakes: list[WakeInfo]  # soonest first
+
+
+class WakeDeleted(TypedDict):
+    type: Literal["wake_deleted"]
+    req_id: ReqId
+    id: str
+    deleted: bool  # false if the session has no wake with this id
 
 
 class Error(TypedDict):
@@ -893,5 +1007,8 @@ ServerFrame = (
     | MessageStatusResult
     | WhoamiResult
     | SessionMoved
+    | WakeCreated
+    | WakeListResult
+    | WakeDeleted
     | Error
 )

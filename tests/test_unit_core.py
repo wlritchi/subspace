@@ -1,6 +1,6 @@
 # vim: filetype=python
-"""Unit tests for the scheduled-callback store, the server settings, and the
-server's warm-retention reaper."""
+"""Unit tests for the server settings, wake and delivery rules of the core, and
+the server's reapers."""
 
 import asyncio
 import importlib.util
@@ -17,27 +17,6 @@ import pytest
 import pr_monitor
 import scheduler
 import settings
-
-# --------------------------------------------------------------------------- #
-# scheduler
-# --------------------------------------------------------------------------- #
-
-
-def test_scheduler_due_and_delete(tmp_path, monkeypatch):
-    monkeypatch.setenv("SUBSPACE_DATA_DIR", str(tmp_path))
-    callback_id = scheduler.schedule("sid", time.time() - 1, kind="demo")
-    due = scheduler.due_callbacks("sid", time.time())
-    assert [e["id"] for e in due] == [callback_id]
-    assert [e["id"] for e in scheduler.pending("sid")] == [callback_id]
-    scheduler.delete("sid", callback_id)
-    assert scheduler.pending("sid") == []
-
-
-def test_scheduler_not_yet_due(tmp_path, monkeypatch):
-    monkeypatch.setenv("SUBSPACE_DATA_DIR", str(tmp_path))
-    scheduler.schedule("sid", time.time() + 1000)
-    assert scheduler.due_callbacks("sid", time.time()) == []
-    assert len(scheduler.pending("sid")) == 1
 
 
 # --------------------------------------------------------------------------- #

@@ -170,3 +170,37 @@ def test_done_detail_is_one_short_line() -> None:
     detail = wake.done_detail(409, content)
     assert detail is not None
     assert "\n" not in detail and len(detail) == wake.MAX_NOTE
+
+
+def test_scheduled_wake_skips_the_cooldown_but_not_the_grace() -> None:
+    def due(**kwargs: object) -> float | None:
+        args: dict = {"live": False, "has_due": True, "last_seen": 1000.0}
+        args.update(kwargs)
+        return wake.scheduled_due_at(grace=GRACE, **args)
+
+    assert due(live=True) is None
+    assert due(has_due=False) is None
+    assert due() == 1000.0 + GRACE
+    assert due(started_at=5000.0) == 5000.0 + GRACE
+    # A retry after a POST that was not accepted waits for its time.
+    assert due(retry_at=9000.0) == 9000.0
+
+
+def test_scheduled_retry_delay_doubles_up_to_six_hours() -> None:
+    delays = [wake.scheduled_retry_delay(n, COOLDOWN) for n in range(1, 10)]
+    assert delays[:4] == [300.0, 600.0, 1200.0, 2400.0]
+    assert delays[-1] == wake.SCHEDULED_RETRY_MAX_SECONDS == 6 * 3600.0
+    # A cooldown of 0 does not make a tight loop.
+    assert wake.scheduled_retry_delay(1, 0.0) == wake.SCHEDULED_RETRY_MIN_SECONDS
+
+
+def test_scheduled_item_and_reopen() -> None:
+    assert wake.scheduled_item("w1", 12.5) == {
+        "kind": "wake",
+        "id": "w1",
+        "due_at": 12.5,
+    }
+    assert wake.scheduled_reopen("w1", "s1") == {
+        "reason": "scheduled wake w1",
+        "by": "s1",
+    }

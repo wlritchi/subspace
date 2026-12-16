@@ -120,12 +120,19 @@ def _accounts_file(data_dir: Path, hooks_port: int) -> dict[str, str]:
         f'[[account.webhook]]\nhandle = "wk-file"\nurl = "{base}/file"\n'
         f'key_file = "{key_file}"\ngrace_seconds = {GRACE}\ncooldown_seconds = 0\n'
     )
+    # An account for scheduled wakes, with one webhook for all its sessions.
+    sw_token, sw_id, sw_digest = accounts.new_token()
     (data_dir / "accounts.toml").write_text(
         f'[[account]]\nid = "ci"\nchannels = ["ops"]\n'
         f'[[account.credential]]\nid = "{credential_id}"\n'
         f'secret_sha256 = "{digest}"\n{webhooks}'
+        '[[account]]\nid = "sw"\npermissions = ["messaging", "schedule"]\n'
+        "min_wake_period_seconds = 0\n[account.limits]\nwakes = 5\n"
+        f'[[account.credential]]\nid = "{sw_id}"\nsecret_sha256 = "{sw_digest}"\n'
+        f'[[account.webhook]]\nurl = "{base}/sched"\nkey = "{HOOK_KEY}"\n'
+        f"grace_seconds = {GRACE}\ncooldown_seconds = {COOLDOWN}\n"
     )
-    return {"ci": token}
+    return {"ci": token, "sw": sw_token}
 
 
 def _core_env(core_port: int, data_dir: Path, retry: str = "0.2,0.2,0.2") -> dict:

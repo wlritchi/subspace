@@ -12,8 +12,13 @@ from urllib.parse import quote
 
 # Delays before the second, third, and fourth attempt.
 RETRY_DELAYS = (5.0, 30.0, 120.0)
-# The body lists at most this many messages.
+# The body lists at most this many items.
 MAX_ITEMS = 10
+# A scheduled wake that no POST accepted is tried again after the webhook's
+# cooldown, then after twice the delay each time, up to this.
+SCHEDULED_RETRY_MAX_SECONDS = 6 * 3600.0
+# The first retry delay when the cooldown is shorter.
+SCHEDULED_RETRY_MIN_SECONDS = 1.0
 
 
 def due_at(
@@ -44,6 +49,47 @@ def due_at(
     return due
 
 
+def scheduled_due_at(
+    *,
+    live: bool,
+    has_due: bool,
+    last_seen: float,
+    grace: float,
+    retry_at: float = 0.0,
+    started_at: float = 0.0,
+) -> float | None:
+    """The earliest time at which the core may send a wake for a scheduled
+    wake's occurrence, or None if it must not send one.
+
+    ``has_due`` is True if the session has an occurrence that no POST accepted.
+    Unlike a message wake, the cooldown does not apply: the minimum period of a
+    cron limits how often a session's wakes fire. ``retry_at`` is when the
+    next try after a POST that was not accepted may go, or 0.
+    """
+    if live or not has_due:
+        return None
+    return max(max(last_seen, started_at) + grace, retry_at)
+
+
+def scheduled_retry_delay(attempts: int, cooldown: float) -> float:
+    """The delay before the next try of a scheduled wake after ``attempts``
+    tries that no POST accepted (1 or more)."""
+    base = max(cooldown, SCHEDULED_RETRY_MIN_SECONDS)
+    return min(base * 2.0 ** max(0, attempts - 1), SCHEDULED_RETRY_MAX_SECONDS)
+
+
+def scheduled_item(wake_id: str, due_at: float) -> dict:
+    """The body item for a scheduled wake's occurrence. Message items have no
+    ``kind``. The prompt is not in the body."""
+    return {"kind": "wake", "id": wake_id, "due_at": due_at}
+
+
+def scheduled_reopen(wake_id: str, session_id: str) -> dict:
+    """The reopen request of a wake body with a scheduled wake: a session
+    that is done is reopened for its own wake."""
+    return {"reason": f"scheduled wake {wake_id}", "by": session_id}
+
+
 def retryable(status: int | None) -> bool:
     """True if a wake that got ``status`` (None: no response) is tried again."""
     return status is None or status == 429 or status >= 500
@@ -58,7 +104,7 @@ def body(
 ) -> dict:
     """The JSON body of a wake. ``session`` is the session id, ``handle`` the
     session's current handle, ``harness`` the agent program of the session.
-    ``items`` describe the messages, oldest first."""
+    ``items`` describe the scheduled wakes, then the messages oldest first."""
     return {
         "event": "wake",
         "account": account,

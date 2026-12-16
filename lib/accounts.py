@@ -70,7 +70,8 @@ class Limits:
     # For each session.
     channels: int | None = 10
     pr_subscriptions: int | None = 0
-    callbacks: int | None = 0
+    # Scheduled wakes.
+    wakes: int | None = 0
 
 
 UNLIMITED = Limits(
@@ -78,9 +79,13 @@ UNLIMITED = Limits(
     posts_per_minute=None,
     channels=None,
     pr_subscriptions=None,
-    callbacks=None,
+    wakes=None,
 )
 _LIMIT_KEYS = frozenset(Limits.__dataclass_fields__)
+# The old name of the wakes limit. It is read as wakes for one release.
+_LEGACY_WAKES_LIMIT = "callbacks"
+# The shortest gap between two fires of a recurring wake, by default.
+DEFAULT_MIN_WAKE_PERIOD_SECONDS = 3600.0
 
 
 @dataclass(frozen=True)
@@ -251,6 +256,9 @@ class Account:
     permissions: frozenset[str] = DEFAULT_PERMISSIONS
     max_severity: str = "normal"
     limits: Limits = field(default_factory=Limits)
+    # The shortest gap that a cron of a recurring wake may have between two
+    # fires, because each fire can resume an offline session for a turn.
+    min_wake_period_seconds: float = DEFAULT_MIN_WAKE_PERIOD_SECONDS
     credentials: tuple[Credential, ...] = ()
     webhooks: tuple[Webhook, ...] = ()
     # Accounts whose sessions this account can address by session id in a DM.
@@ -348,12 +356,23 @@ def _parse_limits(raw: object, where: str, base: Limits) -> Limits:
         return base
     if not isinstance(raw, dict):
         raise AccountsError(f"{where}: limits must be a table")
-    _check_keys(raw, set(_LIMIT_KEYS), f"{where}.limits")
+    _check_keys(raw, {*_LIMIT_KEYS, _LEGACY_WAKES_LIMIT}, f"{where}.limits")
     values: dict[str, int] = {}
     for key, value in raw.items():
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise AccountsError(f"{where}.limits.{key} must be an integer >= 0")
         values[key] = value
+    if _LEGACY_WAKES_LIMIT in values:
+        if "wakes" in values:
+            raise AccountsError(
+                f"{where}.limits: set wakes, not both wakes and callbacks"
+            )
+        print(
+            f"subspace: {where}.limits.callbacks is read as wakes; rename it, "
+            "because a later release will not accept it",
+            file=sys.stderr,
+        )
+        values["wakes"] = values.pop(_LEGACY_WAKES_LIMIT)
     return replace(base, **values)
 
 
@@ -459,6 +478,7 @@ def _parse_account(raw: object, index: int, default_id: str) -> Account:
             "credential",
             "webhook",
             "session_accounts",
+            "min_wake_period_seconds",
         },
         where,
     )
@@ -532,6 +552,9 @@ def _parse_account(raw: object, index: int, default_id: str) -> Account:
         permissions=frozenset(permissions),
         max_severity=max_severity,
         limits=_parse_limits(raw.get("limits"), where, base.limits),
+        min_wake_period_seconds=_seconds(
+            raw, "min_wake_period_seconds", base.min_wake_period_seconds, where
+        ),
         credentials=tuple(
             _parse_credential(c, f"{where} credential[{i}]")
             for i, c in enumerate(credentials)
