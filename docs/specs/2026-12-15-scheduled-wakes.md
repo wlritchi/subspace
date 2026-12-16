@@ -261,6 +261,7 @@ New frames, with the `schedule` permission:
 ```python
 class WakeCreate(TypedDict):
     """Reply: ``wake_created``."""
+
     type: Literal["wake_create"]
     req_id: ReqId
     session_id: str
@@ -271,14 +272,18 @@ class WakeCreate(TypedDict):
     tz: NotRequired[str]
     until: NotRequired[float]
 
+
 class WakeList(TypedDict):
     """Reply: ``wake_list_result``."""
+
     type: Literal["wake_list"]
     req_id: ReqId
     session_id: str
 
+
 class WakeDelete(TypedDict):
     """Reply: ``wake_deleted``."""
+
     type: Literal["wake_delete"]
     req_id: ReqId
     session_id: str
