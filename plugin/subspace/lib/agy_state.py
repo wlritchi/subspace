@@ -213,9 +213,11 @@ def flock_inodes(pid: int, proc: Path = PROC) -> set[int]:
 
 
 # The fields of struct flock, in the order of each platform.
+# Each format is the size of the C struct, with its trailing padding:
+# Python 3.14 refuses a reply that is larger than the buffer.
 _FLOCK_LAYOUTS: dict[str, tuple[str, tuple[str, ...]]] = {
     "darwin": ("@qqihh", ("l_start", "l_len", "l_pid", "l_type", "l_whence")),
-    "linux": ("@hhqqi", ("l_type", "l_whence", "l_start", "l_len", "l_pid")),
+    "linux": ("@hhqqi4x", ("l_type", "l_whence", "l_start", "l_len", "l_pid")),
 }
 
 
