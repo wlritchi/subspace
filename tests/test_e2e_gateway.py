@@ -177,7 +177,7 @@ def test_tools_follow_permissions(stack: Stack) -> None:
             names = {t.name for t in (await client.list_tools()).tools}
         assert {"post", "dm", "catch_up", "whoami", "attach"} <= names
         assert "subscribe_github_pr" not in names
-        assert "schedule_test_notification" not in names
+        assert "wake_create" not in names and "wake_list" not in names
 
     asyncio.run(scenario())
 

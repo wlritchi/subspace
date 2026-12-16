@@ -611,7 +611,7 @@ def test_message_text_says_it_is_not_from_the_user(relay):
     lines = text.splitlines()
     assert lines[0] == (
         "subspace delivery: 2 items from the subspace server (agent messages, "
-        "PR events, callbacks), not from the user."
+        "PR events, scheduled wakes), not from the user."
     )
     assert "subspace message from reviewer in #ops (msg:7, not from the user):" in lines
     assert "subspace pr check (n1, not from the user):" in lines

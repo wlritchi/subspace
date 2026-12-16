@@ -27,9 +27,7 @@ UNAUTHORIZED_CLOSE_CODE = 1008
 
 # relay -> server
 REGISTER = "register"  # {session_id}            attach this connection to a session
-SCHEDULE = "schedule"  # {req_id, session_id, delay_seconds, kind}
 ACK = "ack"  # {id}                              a delivered notification was handled
-LIST = "list"  # {req_id, session_id}
 SUBSCRIBE_PR = "subscribe_pr"  # {req_id, session_id, owner, repo, number}
 UNSUBSCRIBE_PR = "unsubscribe_pr"  # {req_id, session_id, owner, repo, number}
 LIST_PR_SUBSCRIPTIONS = "list_pr_subscriptions"  # {req_id, session_id}
@@ -74,6 +72,11 @@ WHOAMI = "whoami"  # {req_id}
 # Claude Code moved the conversation of from_session_id to session_id. Servers
 # before this verb reply ERROR "unknown message type: move_session".
 MOVE_SESSION = "move_session"  # {req_id, session_id, from_session_id}
+# Scheduled wakes. Servers before these verbs reply ERROR "unknown message type".
+# {req_id, session_id, prompt, at? | delay_seconds? | cron?, tz?, until?}
+WAKE_CREATE = "wake_create"
+WAKE_LIST = "wake_list"  # {req_id, session_id}
+WAKE_DELETE = "wake_delete"  # {req_id, session_id, id}
 
 # server -> relay
 # NOTIFY meta optionally carries message-gating fields when kind=="message":
@@ -83,8 +86,9 @@ MOVE_SESSION = "move_session"  # {req_id, session_id, from_session_id}
 NOTIFY = (
     "notify"  # {id, content, meta, session_id?}  deliver this to the agent, then ack
 )
-SCHEDULED = "scheduled"  # {req_id, id, due_at}
-LIST_RESULT = "list_result"  # {req_id, items}
+WAKE_CREATED = "wake_created"  # {req_id, id, next_at, tz, wakeable}
+WAKE_LIST_RESULT = "wake_list_result"  # {req_id, wakes}
+WAKE_DELETED = "wake_deleted"  # {req_id, id, deleted}
 SUBSCRIBED = "subscribed"  # {req_id, pr, summary, merged, closed, instance?}
 UNSUBSCRIBED = "unsubscribed"  # {req_id, pr, instance?}
 SUBSCRIPTIONS_RESULT = (
@@ -111,5 +115,5 @@ SUBSCRIPTION_LIST = (
 # the reaction's own id; ERROR reports not-a-member / unknown message / invalid reaction).
 MESSAGE_STATUS_RESULT = "message_status_result"  # {req_id, delivered: [name...], pending: [name...], reactions: [{by, reaction}]}
 WHOAMI_RESULT = "whoami_result"  # {req_id, session_id}
-SESSION_MOVED = "session_moved"  # {req_id, topics, pr_subscriptions, callbacks, handle}
+SESSION_MOVED = "session_moved"  # {req_id, topics, pr_subscriptions, wakes?, handle}
 ERROR = "error"  # {req_id, error}

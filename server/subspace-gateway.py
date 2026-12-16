@@ -41,7 +41,7 @@ Config (env):  SUBSPACE_GATEWAY_HOST (default 127.0.0.1)
 
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["mcp>=2.3,<3", "uvicorn", "websockets", "subspace-protocol"]
+# dependencies = ["mcp>=2.3,<3", "uvicorn", "websockets", "tzdata", "subspace-protocol"]
 #
 # [tool.uv.sources]
 # subspace-protocol = { path = "../protocol", editable = true }
@@ -59,10 +59,12 @@ import secrets
 import sys
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, NotRequired, TypedDict
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import subspace_protocol as proto
 import uvicorn
@@ -1281,8 +1283,9 @@ _TOOL_PERMISSIONS: dict[str, str] = {
     "message_status": "messaging",
     "set_threshold": "messaging",
     "list_subscriptions": "messaging",
-    "schedule_test_notification": "schedule",
-    "list_scheduled_notifications": "schedule",
+    "wake_create": "schedule",
+    "wake_list": "schedule",
+    "wake_delete": "schedule",
     "subscribe_github_pr": "pr",
     "unsubscribe_github_pr": "pr",
     "refresh_github_pr": "pr",
@@ -2008,7 +2011,7 @@ async def list_subscriptions(ctx: Context) -> str:
 async def catch_up(
     ctx: Context, max_items: int = CATCHUP_MAX_ITEMS, redeliver: bool = False
 ) -> str:
-    """Retrieve pending notifications: messages, PR updates, and callbacks.
+    """Retrieve pending notifications: messages, PR updates, and scheduled wakes.
 
     Nothing is pushed to you through this gateway, so call this periodically and
     after long pauses. Items count as delivered when a call returns them. If the
@@ -2065,33 +2068,144 @@ async def ack(ctx: Context) -> str:
     return f"Acknowledged {count} notification(s)."
 
 
-# --- scheduled callbacks and PRs --------------------------------------------
+# --- scheduled wakes and PRs ------------------------------------------------
+
+
+def _zone(name: str | None) -> ZoneInfo:
+    """The zone for an IANA name; UTC for None. Raises GatewayError."""
+    try:
+        return ZoneInfo(name or "UTC")
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise GatewayError(
+            f"Unknown time zone {name!r}: give an IANA zone name, such as "
+            "America/Toronto."
+        ) from None
+
+
+def _wake_epoch(text: str, zone: ZoneInfo, name: str) -> float:
+    """An ISO 8601 date and time as epoch seconds; with no offset, in
+    ``zone``. Raises GatewayError."""
+    try:
+        value = datetime.fromisoformat(text.strip())
+    except ValueError:
+        raise GatewayError(
+            f"{name} {text!r} is not an ISO 8601 date and time, such as "
+            "2027-03-01T09:00 or 2027-03-01T09:00-05:00."
+        ) from None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=zone)
+    return value.timestamp()
+
+
+def _wake_time(epoch: float, zone: ZoneInfo) -> str:
+    local = datetime.fromtimestamp(epoch, zone).isoformat(timespec="minutes")
+    utc = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    return local if local.endswith("+00:00") else f"{local} ({utc})"
 
 
 @_tool
-async def schedule_test_notification(ctx: Context, delay_seconds: int = 300) -> str:
-    """Schedule a callback notification `delay_seconds` out (default 300).
+async def wake_create(
+    ctx: Context,
+    prompt: str,
+    at: str | None = None,
+    delay_seconds: int | None = None,
+    cron: str | None = None,
+    tz: str | None = None,
+    until: str | None = None,
+) -> str:
+    """Ask subspace to wake this session later with `prompt`.
 
-    It arrives through catch_up when it is due, even across a restart.
+    The server keeps the wake, also across your session's exit, a restart, and
+    a done mark. When it is due, it arrives through catch_up; if the session is
+    not running and has a webhook, the webhook starts it. Use it for waits of
+    days or more, or that must outlive this session: "check in March whether
+    upstream fixed X", "every weekday at 9, check the queue". For a wait inside
+    this run of the session, use your client's own scheduling, if it has some.
+    Do not use it to poll for an event that subspace already delivers (a
+    message, a PR update).
+
+    Give exactly one of:
+      at: one-shot, an ISO 8601 date and time, such as 2027-03-01T09:00. With
+        no offset, it is read in `tz`.
+      delay_seconds: one-shot, seconds from now.
+      cron: recurring, 5 fields "minute hour day-of-month month day-of-week",
+        read in `tz`, such as "7 9 * * 1-5" (09:07 on weekdays). The account
+        sets the shortest gap between fires (by default one hour).
+
+    Args:
+        prompt: the instruction to yourself that the wake delivers (at most
+            4000 characters). Write it so that a later you with no memory of
+            this conversation can act on it.
+        tz: an IANA zone name, such as America/Toronto. Default: UTC.
+        until: recurring only, an ISO 8601 time: the last fire is at or before
+            it. Without it, a recurring wake fires until you delete it.
     """
-    reply = await _call(
-        ctx,
-        {"type": proto.SCHEDULE, "delay_seconds": max(0, delay_seconds)},
-        "schedule",
-    )
-    return f"Scheduled callback {reply.get('id')} in {max(0, delay_seconds)}s."
+    zone = _zone(tz)
+    frame: dict[str, Any] = {"type": proto.WAKE_CREATE, "prompt": prompt}
+    if tz:
+        frame["tz"] = tz
+    if at is not None:
+        frame["at"] = _wake_epoch(at, zone, "at")
+    if until is not None:
+        frame["until"] = _wake_epoch(until, zone, "until")
+    if delay_seconds is not None:
+        frame["delay_seconds"] = delay_seconds
+    if cron is not None:
+        frame["cron"] = cron
+    reply = await _call(ctx, frame, "create the wake")
+    lines = [
+        f"Wake {reply.get('id')} created. First fire: "
+        f"{_wake_time(float(reply.get('next_at') or 0), zone)}."
+    ]
+    if not tz:
+        lines.append("No time zone was given, so the times are in UTC.")
+    if not reply.get("wakeable"):
+        lines.append(
+            "This session has no webhook, so the wake cannot start it: it "
+            "waits for your next catch_up."
+        )
+    return " ".join(lines)
 
 
 @_tool
-async def list_scheduled_notifications(ctx: Context) -> str:
-    """List this session's pending scheduled notifications."""
-    reply = await _call(ctx, {"type": proto.LIST}, "list callbacks")
-    items = reply.get("items") or []
-    if not items:
-        return "No scheduled notifications."
-    return "\n".join(
-        f"- {i['id']} ({i.get('kind')}) due {i.get('due_at')}" for i in items
-    )
+async def wake_list(ctx: Context) -> str:
+    """List this session's scheduled wakes (from wake_create), soonest first."""
+    reply = await _call(ctx, {"type": proto.WAKE_LIST}, "list wakes")
+    wakes = reply.get("wakes") or []
+    if not wakes:
+        return "This session has no scheduled wakes."
+    lines = ["Scheduled wakes:"]
+    for wake in wakes:
+        zone = _zone(wake.get("tz"))
+        if wake.get("cron"):
+            schedule = f'cron "{wake["cron"]}" ({wake.get("tz")})'
+        else:
+            schedule = f"at {_wake_time(float(wake.get('at') or 0), zone)}"
+        parts = [f"- {wake.get('id')}: {schedule}"]
+        if wake.get("next_at") is not None:
+            parts.append(f"next {_wake_time(float(wake['next_at']), zone)}")
+        if wake.get("until") is not None:
+            parts.append(f"until {_wake_time(float(wake['until']), zone)}")
+        parts.append(f"fired {wake.get('fires', 0)} time(s)")
+        if wake.get("pending"):
+            parts.append("a fire is not acknowledged yet")
+        created = datetime.fromtimestamp(float(wake.get("created_at") or 0), zone)
+        parts.append(f"created {created.date().isoformat()}")
+        first = str(wake.get("prompt") or "").strip().splitlines()
+        lines.append("; ".join(parts) + f": {first[0] if first else '(no prompt)'}")
+    return "\n".join(lines)
+
+
+@_tool
+async def wake_delete(ctx: Context, id: str) -> str:  # noqa: A002 - the name the agent sees
+    """Delete one of this session's scheduled wakes, by the id from wake_list.
+
+    This also removes a fire that is not acknowledged yet.
+    """
+    reply = await _call(ctx, {"type": proto.WAKE_DELETE, "id": id}, "delete the wake")
+    if not reply.get("deleted"):
+        return f"This session has no wake {id}."
+    return f"Deleted wake {id}."
 
 
 def _pr_frame(kind: str, pr: str, forgejo: bool) -> dict[str, Any]:

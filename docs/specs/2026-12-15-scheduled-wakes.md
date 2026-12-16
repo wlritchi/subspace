@@ -1,6 +1,6 @@
 # Scheduled wakes
 
-Status: draft. Date: 2026-12-15.
+Status: implemented. Date: 2026-12-15.
 
 This spec uses the terms of the [identity spec](2026-10-10-identity.md) and the
 wake rules of the [launcher wake spec](2026-10-28-launcher-wake.md). It does the
@@ -67,7 +67,8 @@ wake_delete(id)
 | `until`         | Recurring only: an ISO 8601 time. The wake fires for the last time at or before it. |
 
 Exactly one of `at`, `delay_seconds` and `cron` is required. A time in the past
-is an error, not a wake that fires at once.
+is an error, not a wake that fires at once. So is a time more than 100 years
+ahead, and an `at` or `until` that is not a finite number.
 
 The reply gives the wake id, the next fire time in `tz` and in UTC, and
 `wakeable`: true if the session has a webhook (see "Presence" in the launcher
@@ -104,8 +105,9 @@ harness's own:
 ## Time zones
 
 The relay sends the host's IANA zone as the default for `tz`. On Linux and
-macOS it reads the zone from `TZ`, else from the `/etc/localtime` link. If it
-cannot find a name, it sends no zone. The gateway sends no zone. With no zone,
+macOS it reads the zone from `TZ` (without a leading `:` or a path up to
+`zoneinfo/`), else from the `/etc/localtime` link. If it cannot find a name, it
+sends no zone. The gateway sends no zone. With no zone,
 the server uses UTC and the reply says so.
 
 The server stores the zone name, not an offset, and computes each fire in that
@@ -134,6 +136,10 @@ class WakeMeta(TypedDict):
 The level is not gated by the session's threshold. The session asked for the
 wake, so it always surfaces.
 
+The notify id is `wake:<wake id>:<due_at in ms>`. A fire that merges into an
+occurrence changes its `due_at`, so the merged occurrence has a new id and is
+delivered again; an ack of the earlier id does not clear it.
+
 The content says that the session itself set the wake, so the agent reads the
 prompt as its own instruction and not as an outside event:
 
@@ -156,14 +162,20 @@ with the launcher wake rules, but with these differences:
 - **Item.** The wake body lists the wake as an item:
   `{"kind": "wake", "id": "<wake id>", "due_at": <epoch>}`. Message items have
   no `kind`; a receiver treats an item with no `kind` as a message. The prompt
-  is not in the body.
+  is not in the body. One POST carries the session's due wakes first, then its
+  messages that a wake did not cover yet.
 - **Reopen.** The body always has
   `"reopen": {"reason": "scheduled wake <id>", "by": "<session id>"}`. For a
   `done` session, hyperspace then reopens the session and resumes it. The wake
-  credential already needs the `reopen` scope for DM reopens.
+  credential already needs the `reopen` scope for DM reopens. A body with a
+  wake item carries the wake's reopen, also when a DM in it asks to reopen.
 - **Retries.** A wake that no POST accepted stays pending. The core tries it
-  again after `cooldown_seconds`, then with a doubled delay each time, up to six
-  hours, until a POST is accepted or the session connects.
+  again after `cooldown_seconds` (at least one second), then with a doubled
+  delay each time, up to six hours, until a POST is accepted or the session
+  connects. The quick retries of a message wake (5, 30 and 120 s) come first.
+- **New fire.** A fire that merges into an occurrence that a POST already
+  woke makes the occurrence not woken again, so the session is woken for the
+  new fire.
 
 The resumed session connects, and the relay delivers the wake in its first turn
 as above.
@@ -234,9 +246,13 @@ The account limit `callbacks` becomes `wakes`: wakes for each session. An
 accounts file that still says `callbacks` is read as `wakes` for one release,
 with a warning.
 
-A new account setting, `min_wake_period_seconds` (default 3600), is the shortest
-gap that a cron may have between two fires. The core finds a cron's shortest gap
-from its fires in the next 366 days.
+A new account setting, `min_wake_period_seconds` (a key of `[[account]]`,
+default 3600, for the default account too), is the shortest gap that a cron may
+have between two fires. The core finds a cron's shortest gap from its fires in
+the 366 days from its first fire. It starts at the first fire, not at now: the
+first fire of `* * 29 2 *` can be more than a year away.
+
+`whoami` gives the limit as `wakes`, and as `callbacks` for one release.
 
 ## Protocol
 
@@ -275,8 +291,12 @@ test callback. An old server drops a frame type that it does not know, and the
 relay reports the feature as not supported.
 
 The `schedule` and `list` frames stay for one release, for old relays. The
-server stores what they make as one-shot wakes with an empty prompt. Then they
-go, with `CallbackMeta`.
+server stores what they make as one-shot wakes with an empty prompt, and
+delivers them with `WakeMeta`. Then they go, with `CallbackMeta`. A callback
+file of the old store becomes such a wake when the server starts.
+
+`session_moved` gets `wakes`, the number of wakes moved; `callbacks` stays, with
+the same number, for one release.
 
 Protocol: a minor version, for the new frames and `WakeMeta`.
 

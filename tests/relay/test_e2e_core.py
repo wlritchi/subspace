@@ -1,6 +1,6 @@
 # vim: filetype=python
 """End-to-end tests for the relay's connection to the server: the scheduled
-callback path, reconnection, a refused token, and a server restart.
+wake path, reconnection, a refused token, and a server restart.
 
 These spawn the real server and relay with `uv run` and drive the relay with a
 raw MCP client over stdio."""
@@ -26,7 +26,6 @@ EXPECTED_TOOLS = [
     "list_channels",
     "list_forgejo_pr_subscriptions",
     "list_github_pr_subscriptions",
-    "list_scheduled_notifications",
     "list_subscriptions",
     "message_status",
     "post",
@@ -34,7 +33,6 @@ EXPECTED_TOOLS = [
     "refresh_forgejo_pr",
     "refresh_github_pr",
     "register_agent",
-    "schedule_test_notification",
     "set_availability",
     "set_channel_topic",
     "set_threshold",
@@ -43,6 +41,9 @@ EXPECTED_TOOLS = [
     "unregister_agent",
     "unsubscribe_forgejo_pr",
     "unsubscribe_github_pr",
+    "wake_create",
+    "wake_delete",
+    "wake_list",
 ]
 
 
@@ -61,12 +62,19 @@ async def _wait_connected(read, write, first_id: int, timeout: float = 40.0) -> 
 
 
 async def _schedule_and_receive(read, write, request_id: int, session_id: str) -> None:
+    prompt = f"wake test for {session_id}"
     text, channels = await h.mcp_call(
-        read, write, request_id, "schedule_test_notification", {"delay_seconds": 2}
+        read,
+        write,
+        request_id,
+        "wake_create",
+        {"prompt": prompt, "delay_seconds": 2},
     )
-    assert "Scheduled callback" in text
+    assert "created" in text, text
     event = channels[0] if channels else await h.mcp_await_channel(read)
-    assert event is not None and f"session_id={session_id}" in event.params["content"]
+    assert event is not None
+    content = event.params["content"]
+    assert content.startswith("Scheduled wake ") and content.endswith(prompt)
 
 
 def test_schedule_deliver_and_ack(tmp_path):
@@ -85,14 +93,12 @@ def test_schedule_deliver_and_ack(tmp_path):
                 request_id = 4
                 deadline = time.time() + 10
                 while True:
-                    text, _ = await h.mcp_call(
-                        read, write, request_id, "list_scheduled_notifications"
-                    )
+                    text, _ = await h.mcp_call(read, write, request_id, "wake_list")
                     request_id += 1
-                    if "No scheduled notifications" in text or time.time() > deadline:
+                    if "no scheduled wakes" in text or time.time() > deadline:
                         break
                     await anyio.sleep(0.3)
-                assert "No scheduled notifications" in text
+                assert "no scheduled wakes" in text
 
         anyio.run(scenario)
 

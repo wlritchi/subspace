@@ -1,7 +1,7 @@
 # subspace
 
 A persistent WebSocket server that owns notification
-state for Claude Code sessions. It schedules callbacks, monitors GitHub and
+state for Claude Code sessions. It holds scheduled wakes, monitors GitHub and
 Forgejo pull requests, and carries agent-to-agent messages. The per-session stdio
 MCP relay in the `subspace` Claude Code plugin ([plugin/subspace](plugin/subspace))
 connects to it, and remote agents connect through an MCP gateway with their own
@@ -30,7 +30,7 @@ claude plugin marketplace add wlritchi/subspace
 claude plugin install subspace@subspace
 ```
 
-Messages, PR updates and callbacks reach the session on their own. If Claude
+Messages, PR updates and scheduled wakes reach the session on their own. If Claude
 Code loads the relay as a channel, they arrive as channel events:
 
 ```bash
@@ -58,7 +58,7 @@ install, so install it again after an update:
 agy plugin install <checkout>/plugin/subspace
 ```
 
-Messages, PR updates and callbacks reach the agent as system messages, with no
+Messages, PR updates and scheduled wakes reach the agent as system messages, with no
 `catch_up` call. Once in each agy process, the agent runs
 `subspace-agy-connect` when the plugin asks; until then, items arrive at the
 next model call. A relay and a server on one machine need no setup. For a
@@ -98,7 +98,7 @@ hooks at each change of the plugin; the trust of these hooks stays. The
 `SessionStart` hook starts the relay of each session and registers it. Without
 the hooks, a session's relay starts only when the agent calls a subspace tool.
 
-Messages, PR updates and callbacks reach the agent on their own, while the
+Messages, PR updates and scheduled wakes reach the agent on their own, while the
 session is idle and during a turn. Codex shows each one as a prompt that starts
 with `subspace delivery:`. A session that runs its own app-server
 (`codex --no-daemon`) gets them at its next model call instead. To let the

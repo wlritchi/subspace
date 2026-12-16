@@ -13,7 +13,14 @@ as unavailable.
 
 It provides two capabilities:
 
-- **Scheduled one-shot callbacks** — proof-of-concept (`schedule_test_notification`).
+- **Scheduled wakes** — `wake_create(prompt, at | delay_seconds | cron, tz,
+until)` asks the server to deliver `prompt` to the session later: once, or on
+  a 5-field cron schedule in an IANA zone (DST-correct), for any distance in the
+  future. A due wake for a session with no connection wakes it through the
+  webhook (see below) and asks to reopen it if it is done. Fires of a recurring
+  wake that the session did not ack merge into one, with a `missed` count, also
+  after a server restart. `wake_list` and `wake_delete` manage them. See
+  `docs/specs/2026-12-15-scheduled-wakes.md`.
 - **GitHub PR monitoring** — `subscribe_github_pr(org/repo#number)` polls the PR
   and pushes rich notifications (merge conflicts, short comments inline,
   inline-comment line ranges, links) for checks, reviews, conversation + inline
@@ -44,13 +51,13 @@ It provides two capabilities:
 | ------------------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `SUBSPACE_WS_HOST`                    | `127.0.0.1`                | WebSocket bind host                                                                                            |
 | `SUBSPACE_WS_PORT`                    | `8137`                     | WebSocket port                                                                                                 |
-| `SUBSPACE_DATA_DIR`                   | `$XDG_DATA_HOME/subspace`  | Where callbacks and PR state are persisted                                                                     |
+| `SUBSPACE_DATA_DIR`                   | `$XDG_DATA_HOME/subspace`  | Where sessions, messages, scheduled wakes and PR state are persisted                                           |
 | `SUBSPACE_TOKEN`                      | auto (`<DATA_DIR>/token`)  | Master token: access to the default account                                                                    |
 | `SUBSPACE_DEFAULT_ACCOUNT`            | `default`                  | Id of the default account (choose it once)                                                                     |
 | `SUBSPACE_ACCOUNTS_FILE`              | `<DATA_DIR>/accounts.toml` | Accounts and credentials (optional)                                                                            |
 | `SUBSPACE_ACCOUNTS_CHECK_SECONDS`     | `5`                        | How often to reload the accounts file and check credentials                                                    |
 | `SUBSPACE_HANDLE_IDLE_SECONDS`        | `900`                      | A handle whose session has had no connection this long can be registered by another session without `takeover` |
-| `SUBSPACE_SESSION_TTL_DAYS`           | `30`                       | Remove a session (handle, memberships, PR subscriptions, callbacks) after this long with no connection         |
+| `SUBSPACE_SESSION_TTL_DAYS`           | `30`                       | Remove a session and its state after this long with no connection; not while a wake fires again                |
 | `SUBSPACE_WAKE_RETRY_SECONDS`         | `5,30,120`                 | Delays before each retry of a webhook wake that failed (network error, 5xx, 429)                               |
 | `GITHUB_TOKEN`                        | —                          | Token for PR polling (`gh auth token`)                                                                         |
 | `GITHUB_API_URL`                      | `https://api.github.com`   | API base (set for GitHub Enterprise / tests)                                                                   |
@@ -160,7 +167,7 @@ See `docs/specs/2026-10-10-identity.md` for the design.
   shown below.
 - **Session.** A client attaches to a session in its account with a session id
   that it supplies. All state (channel memberships, unread messages, PR
-  subscriptions, callbacks) belongs to the session.
+  subscriptions, scheduled wakes) belongs to the session.
 - **Handle.** A session can register a handle so that other sessions can
   address it. Inside an account a handle is bare (`reviewer`); from another
   account it is `reviewer@ci`. A handle stays with its session until the
@@ -177,13 +184,14 @@ channels = ["ci", "ops-*"]       # names or prefixes; omit for every channel
 permissions = ["messaging"]      # messaging, schedule, pr
 max_severity = "normal"          # posts and DMs are lowered to this
 session_accounts = []            # DM sessions of these accounts by id; see below
+min_wake_period_seconds = 3600   # shortest gap between two fires of a cron wake
 
 [account.limits]                 # these are the defaults
 sessions = 20                    # sessions in the account
 posts_per_minute = 30            # posts, DMs, and reactions, for the account
 channels = 10                    # for each session
 pr_subscriptions = 0             # for each session
-callbacks = 0                    # for each session
+wakes = 0                        # scheduled wakes, for each session ("callbacks" before)
 
 [[account.credential]]
 id = "k3j2x2m4p7qa"
@@ -256,6 +264,14 @@ with `subPath`), and a new key takes effect without a restart. `key` puts the
 key in the accounts file itself. See "Webhook wake-up" in
 `docs/specs/2026-10-10-remote-agent-mcp.md` and
 `docs/specs/2026-10-28-launcher-wake.md`.
+
+A scheduled wake that comes due for a session with no connection also starts a
+wake, whether or not the session holds a handle, and does not wait for the
+cooldown. Its item in `items` is `{"kind": "wake", "id": …, "due_at": …}`
+(message items have no `kind`), and the body has
+`"reopen": {"reason": "scheduled wake <id>", "by": "<session id>"}`, so that a
+receiver reopens a done session. A wake that no POST accepted is tried again
+after `cooldown_seconds`, then after twice the delay each time, up to six hours.
 
 ### Migration to session keys
 

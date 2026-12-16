@@ -14,7 +14,8 @@ import pytest
 import subspace_protocol as proto
 from _harness import free_port, server_process
 from _wsclient import Client as WsClient
-from test_e2e_wake import GRACE, Hooks, _accounts_file, _core_env
+from test_e2e_gateway import Stack, _text
+from test_e2e_wake import GRACE, Hooks, _accounts_file, _core_env, _stack
 
 pytestmark = pytest.mark.slow
 
@@ -152,7 +153,7 @@ def test_connected_session_list_delete_and_legacy_frames(
         listed = await client.request({"type": proto.LIST, "session_id": "sw-on"})
         assert [i["id"] for i in listed["items"]] == [reply["id"]]
 
-        # Errors.
+        # Bad requests get an error reply.
         reply = await client.request(
             {
                 "type": proto.WAKE_CREATE,
@@ -220,3 +221,37 @@ def test_overdue_wakes_fire_once_after_a_restart(tmp_path: Path, hooks: Hooks) -
     with server_process(core.env):
         time.sleep(GRACE + 1.5)
     assert len(_for(hooks, "sw-r")) == 1
+
+
+def test_gateway_tools(tmp_path: Path, hooks: Hooks) -> None:
+    async def scenario(stack: Stack) -> None:
+        async with stack.mcp("?handle=gw-sched", account="sw") as client:
+            text = await _text(
+                client,
+                "wake_create",
+                prompt="gateway wake",
+                at="2099-03-01T09:00",
+                tz="America/Toronto",
+            )
+            assert "First fire: 2099-03-01T09:00-05:00 (2099-03-01T14:00Z)" in text
+            wake_id = text.split()[1]
+            listed = await _text(client, "wake_list")
+            assert f"- {wake_id}: at 2099-03-01T09:00-05:00" in listed
+            assert listed.endswith(": gateway wake")
+            assert await _text(client, "wake_delete", id=wake_id) == (
+                f"Deleted wake {wake_id}."
+            )
+            text = await _text(client, "wake_create", prompt="soon", delay_seconds=1)
+            assert "times are in UTC" in text
+            await asyncio.sleep(2.0)
+            batch = await _text(client, "catch_up")
+            assert "Scheduled wake" in batch and batch.endswith("soon")
+            assert (
+                await _text(client, "wake_list")
+                == "This session has no scheduled wakes."
+            )
+            text = await _text(client, "wake_create", prompt="p", at="tomorrow")
+            assert "not an ISO 8601" in text
+
+    with _stack(tmp_path, hooks) as stack:
+        asyncio.run(scenario(stack))

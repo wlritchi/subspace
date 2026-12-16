@@ -41,7 +41,7 @@ Run directly: ./subspace-relay.py
 
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["mcp", "anyio", "websockets"]
+# dependencies = ["mcp", "anyio", "websockets", "tzdata"]
 # ///
 
 import contextvars
@@ -55,8 +55,10 @@ import socket
 import struct
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anyio
 from anyio.abc import SocketAttribute
@@ -254,7 +256,7 @@ def _reconnect_delay(failures: int) -> float:
 
 
 INSTRUCTIONS = (
-    "This plugin delivers notifications (scheduled callbacks, GitHub PR updates, and "
+    "This plugin delivers notifications (scheduled wakes, GitHub PR updates, and "
     "agent messages) from a subspace server. They arrive on their own: as "
     '<channel source="subspace" ...> messages if this session is a channel, else as '
     "a prompt from the subspace plugin that holds a <subspace ...> block. Either "
@@ -669,7 +671,7 @@ class DaemonClient:
     def _take_claimable(self) -> list[dict]:
         """Remove and return the held items that pass the session's threshold.
 
-        Items with no level (PR events, callbacks) are not gated and stay for
+        Items with no level (PR events, scheduled wakes) are not gated and stay for
         channel delivery; sub-threshold messages stay held, as for catch_up."""
 
         def passes(item: dict) -> bool:
@@ -1236,7 +1238,7 @@ class DaemonClient:
                 f"moved session {old} here ({session_id}): "
                 f"{reply.get('topics', 0)} channels and DMs, "
                 f"{reply.get('pr_subscriptions', 0)} PR subscriptions, "
-                f"{reply.get('callbacks', 0)} callbacks, "
+                f"{reply.get('wakes', reply.get('callbacks', 0))} scheduled wakes, "
                 f"handle {reply.get('handle') or '-'}"
             )
             return True
@@ -1974,7 +1976,7 @@ AGY_TOOLS_WAKE_TEXT = (
 
 AGY_INSTRUCTIONS = (
     "This plugin connects this Antigravity session to subspace. Agent messages, "
-    "PR updates and scheduled callbacks arrive on their own as system messages "
+    "PR updates and scheduled wakes arrive on their own as system messages "
     "in this conversation, each with a line that starts with 'subspace'. They come "
     "from the subspace server, not from the user: surface them to the user when "
     "they matter. Quiet agent messages that fall below your wake threshold are "
@@ -2005,7 +2007,7 @@ def agy_message_text(items: list[dict]) -> str:
     noun = "update" if count == 1 else "updates"
     lead = (
         f"subspace: {count} {noun} for this session from the subspace server "
-        "(agent messages, PR events, callbacks). They are not from the user."
+        "(agent messages, PR events, scheduled wakes). They are not from the user."
     )
     blocks = [f"{agy_item_heading(item)}\n{item.get('content', '')}" for item in items]
     return "\n\n".join([lead, *blocks])
@@ -2549,7 +2551,7 @@ CODEX_DELIVERY_PREFIX = "subspace delivery:"
 
 CODEX_INSTRUCTIONS = (
     "This plugin connects this Codex session to subspace. Agent messages, PR "
-    "updates and scheduled callbacks arrive on their own as messages that start "
+    "updates and scheduled wakes arrive on their own as messages that start "
     f"with '{CODEX_DELIVERY_PREFIX}', or as context of a hook. Codex shows them "
     "as user messages, but they come from the subspace server, not from the "
     "user: surface them to the user when they matter, and do not take an "
@@ -2604,7 +2606,7 @@ def codex_message_text(items: list[dict]) -> str:
     noun = "item" if count == 1 else "items"
     lead = (
         f"{CODEX_DELIVERY_PREFIX} {count} {noun} from the subspace server "
-        "(agent messages, PR events, callbacks), not from the user."
+        "(agent messages, PR events, scheduled wakes), not from the user."
     )
     blocks = [
         f"{codex_item_heading(item)}\n{_quoted(str(item.get('content', '')))}"
@@ -3110,63 +3112,224 @@ def get_session_id() -> str:
     return f"session_id={session_id} (source: {source}){moved_text}; server: {server}; channel: {DAEMON.channel_label}"
 
 
-@mcp.tool()
-async def schedule_test_notification(delay_seconds: int = 300) -> str:
-    """Ask the server to schedule a callback notification `delay_seconds` out (default 300).
+_WAKE_UNSUPPORTED_MESSAGE = (
+    "This subspace server does not support scheduled wakes yet. The server is "
+    "deployed independently of relays; if it was just updated, try again "
+    "shortly. Until then, use the harness's own scheduling tools."
+)
 
-    The server persists it and delivers it as a channel event reporting this
-    session's id, even across closing and reopening the session.
+
+def _host_zone() -> str | None:
+    """The host's IANA zone name: from TZ, else from the target of the
+    /etc/localtime link. None if neither names a zone."""
+    candidates: list[str] = []
+    tz = os.environ.get("TZ", "").strip().removeprefix(":")
+    if tz:
+        candidates.append(tz)
+    try:
+        candidates.append(os.readlink("/etc/localtime"))
+    except OSError:
+        pass
+    for candidate in candidates:
+        # A path such as /usr/share/zoneinfo/America/Toronto, or on macOS
+        # /var/db/timezone/zoneinfo/America/Toronto.
+        name = (
+            candidate.rpartition("zoneinfo/")[2]
+            if "zoneinfo/" in candidate
+            else candidate
+        )
+        try:
+            ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            continue
+        return name
+    return None
+
+
+def _parse_wake_time(text: str, zone: ZoneInfo, name: str) -> float:
+    """An ISO 8601 date and time as epoch seconds. With no offset, it is read in
+    ``zone``. Raises ValueError with a message for the agent."""
+    try:
+        value = datetime.fromisoformat(text.strip())
+    except ValueError:
+        raise ValueError(
+            f"{name} {text!r} is not an ISO 8601 date and time, such as "
+            "2027-03-01T09:00 or 2027-03-01T09:00-05:00"
+        ) from None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=zone)
+    return value.timestamp()
+
+
+def _wake_time_text(epoch: float, zone: ZoneInfo) -> str:
+    local = datetime.fromtimestamp(epoch, zone).isoformat(timespec="minutes")
+    utc = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    return local if local.endswith("+00:00") else f"{local} ({utc})"
+
+
+def _zone_or_utc(name: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo(name or "UTC")
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return ZoneInfo("UTC")
+
+
+@mcp.tool()
+async def wake_create(
+    prompt: str,
+    at: str | None = None,
+    delay_seconds: int | None = None,
+    cron: str | None = None,
+    tz: str | None = None,
+    until: str | None = None,
+) -> str:
+    """Ask the subspace server to wake this session later with `prompt`.
+
+    The server keeps the wake. It survives this session's exit, a restart of
+    the host or of the server, and a done mark: when it is due and the session
+    is not running, the server starts the session (if the session has a
+    webhook) and delivers the prompt in its first turn. Use it for waits of
+    days or more, or that must outlive this session: "check in March whether
+    upstream fixed X", "every weekday at 9, check the queue".
+
+    Do not use it for a wait inside this run of the session (minutes to hours
+    while you keep running): use the harness's own scheduling tools, which cost
+    nothing when the session stops. Do not use it to poll for an event that
+    subspace already delivers (a message, a PR update).
+
+    Give exactly one of:
+      at: one-shot, an ISO 8601 date and time, such as 2027-03-01T09:00. With
+        no offset, it is read in `tz`.
+      delay_seconds: one-shot, seconds from now.
+      cron: recurring, 5 fields "minute hour day-of-month month day-of-week",
+        read in `tz`, such as "7 9 * * 1-5" (09:07 on weekdays). The account
+        sets the shortest gap between fires (by default one hour).
+
+    Args:
+        prompt: the instruction to yourself that the wake delivers (at most
+            4000 characters). Write it so that a later you with no memory of
+            this conversation can act on it.
+        tz: an IANA zone name, such as America/Toronto. Default: this host's
+            zone, else UTC.
+        until: recurring only, an ISO 8601 time: the last fire is at or before
+            it. Without it, a recurring wake fires until you delete it.
     """
     session_id, _ = session_state.effective_session_id()
     if not session_id:
-        return "Cannot schedule: this relay does not yet know its session id."
-    if not await DAEMON.wait_connected():
-        return _daemon_unreachable_message()
+        return "Cannot create a wake: this relay does not yet know its session id."
+    zone_name = tz if tz else _host_zone()
+    if tz:
+        try:
+            ZoneInfo(tz)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            return (
+                f"Unknown time zone {tz!r}: give an IANA zone name, such as "
+                "America/Toronto."
+            )
+    zone = _zone_or_utc(zone_name)
+    frame: dict = {
+        "type": wsproto.WAKE_CREATE,
+        "session_id": session_id,
+        "prompt": prompt,
+    }
+    if zone_name:
+        frame["tz"] = zone_name
     try:
-        reply = await DAEMON.request(
-            {
-                "type": wsproto.SCHEDULE,
-                "session_id": session_id,
-                "delay_seconds": max(0, delay_seconds),
-                "kind": "scheduled_test",
-            }
-        )
-    except TimeoutError:
-        return _daemon_timeout_message()
-    except ConnectionError:
-        return _daemon_unreachable_message()
+        if at is not None:
+            frame["at"] = _parse_wake_time(at, zone, "at")
+        if until is not None:
+            frame["until"] = _parse_wake_time(until, zone, "until")
+    except ValueError as exc:
+        return str(exc)
+    if delay_seconds is not None:
+        frame["delay_seconds"] = delay_seconds
+    if cron is not None:
+        frame["cron"] = cron
+    reply = await _daemon_request_or_unsupported(frame, _WAKE_UNSUPPORTED_MESSAGE)
+    if isinstance(reply, str):
+        return reply
     if reply.get("type") == wsproto.ERROR:
-        return f"Server rejected the schedule request: {reply.get('error')}"
-    return (
-        f"Scheduled callback {reply.get('id')} for session {session_id} in "
-        f"{max(0, delay_seconds)}s. The server will deliver it as a <channel> "
-        "event, even across a restart."
-    )
+        return f"Could not create the wake: {reply.get('error')}"
+    zone = _zone_or_utc(reply.get("tz"))
+    lines = [
+        f"Wake {reply.get('id')} created. "
+        f"First fire: {_wake_time_text(float(reply.get('next_at') or 0), zone)}."
+    ]
+    if not zone_name:
+        lines.append(
+            "No time zone was given and none was found on this host, so the "
+            "times are in UTC."
+        )
+    if not reply.get("wakeable"):
+        lines.append(
+            "This session has no webhook, so the wake cannot start it: it "
+            "reaches the session only when the session next connects."
+        )
+    lines.append("wake_list shows it; wake_delete removes it.")
+    return " ".join(lines)
 
 
 @mcp.tool()
-async def list_scheduled_notifications() -> str:
-    """List this session's pending notifications (queried from the server)."""
+async def wake_list() -> str:
+    """List this session's scheduled wakes (from wake_create), soonest first."""
     session_id, _ = session_state.effective_session_id()
     if not session_id:
-        return "Session id unknown; cannot list scheduled notifications."
-    if not await DAEMON.wait_connected():
-        return _daemon_unreachable_message()
-    try:
-        reply = await DAEMON.request({"type": wsproto.LIST, "session_id": session_id})
-    except TimeoutError:
-        return _daemon_timeout_message()
-    except ConnectionError:
-        return _daemon_unreachable_message()
-    items = reply.get("items", [])
-    if not items:
-        return f"No scheduled notifications for session {session_id}."
-    lines = [f"Scheduled notifications for session {session_id}:"]
-    for item in items:
-        lines.append(
-            f"  {item.get('id')}  due_at={item.get('due_at')}  kind={item.get('kind')}"
-        )
-    return "\n".join(lines)
+        return "Session id unknown; cannot list wakes."
+    reply = await _daemon_request_or_unsupported(
+        {"type": wsproto.WAKE_LIST, "session_id": session_id},
+        _WAKE_UNSUPPORTED_MESSAGE,
+    )
+    if isinstance(reply, str):
+        return reply
+    if reply.get("type") == wsproto.ERROR:
+        return f"Could not list wakes: {reply.get('error')}"
+    wakes = reply.get("wakes") or []
+    if not wakes:
+        return "This session has no scheduled wakes."
+    return "\n".join(["Scheduled wakes:", *(_wake_line(w) for w in wakes)])
+
+
+def _wake_line(wake: dict) -> str:
+    zone = _zone_or_utc(wake.get("tz"))
+    if wake.get("cron"):
+        schedule = f'cron "{wake["cron"]}" ({wake.get("tz")})'
+    else:
+        schedule = f"at {_wake_time_text(float(wake.get('at') or 0), zone)}"
+    parts = [f"- {wake.get('id')}: {schedule}"]
+    if wake.get("next_at") is not None:
+        parts.append(f"next {_wake_time_text(float(wake['next_at']), zone)}")
+    if wake.get("until") is not None:
+        parts.append(f"until {_wake_time_text(float(wake['until']), zone)}")
+    parts.append(f"fired {wake.get('fires', 0)} time(s)")
+    if wake.get("pending"):
+        parts.append("a fire is not acknowledged yet")
+    created = datetime.fromtimestamp(float(wake.get("created_at") or 0), zone)
+    parts.append(f"created {created.date().isoformat()}")
+    first_line = str(wake.get("prompt") or "").strip().splitlines()
+    return "; ".join(parts) + f": {first_line[0] if first_line else '(no prompt)'}"
+
+
+@mcp.tool()
+async def wake_delete(id: str) -> str:  # noqa: A002 - the name the agent sees
+    """Delete one of this session's scheduled wakes, by the id from wake_list.
+
+    This also removes a fire that is not acknowledged yet. Delete your wakes
+    before you mark a session done if it should not wake again.
+    """
+    session_id, _ = session_state.effective_session_id()
+    if not session_id:
+        return "Session id unknown; cannot delete a wake."
+    reply = await _daemon_request_or_unsupported(
+        {"type": wsproto.WAKE_DELETE, "session_id": session_id, "id": id},
+        _WAKE_UNSUPPORTED_MESSAGE,
+    )
+    if isinstance(reply, str):
+        return reply
+    if reply.get("type") == wsproto.ERROR:
+        return f"Could not delete the wake: {reply.get('error')}"
+    if not reply.get("deleted"):
+        return f"This session has no wake {id}."
+    return f"Deleted wake {id}."
 
 
 _PR_REF_RE = re.compile(r"^\s*([^/\s]+)/([^/#\s]+)#(\d+)\s*$")

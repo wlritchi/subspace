@@ -21,11 +21,15 @@ def test_pull_mode_buffers_then_catch_up(tmp_path):
             ):
                 await h.mcp_handshake(read, write)
 
-                # Schedule a callback. In pull mode the relay must not push it.
+                # Schedule a wake. In pull mode the relay must not push it.
                 text, channels = await h.mcp_call(
-                    read, write, 2, "schedule_test_notification", {"delay_seconds": 2}
+                    read,
+                    write,
+                    2,
+                    "wake_create",
+                    {"prompt": "pull me", "delay_seconds": 2},
                 )
-                assert "Scheduled callback" in text
+                assert "created" in text, text
                 assert not channels
                 assert await h.mcp_await_channel(read, timeout=8) is None
 
@@ -38,7 +42,7 @@ def test_pull_mode_buffers_then_catch_up(tmp_path):
                 # catch_up returns the buffered notification, acks it, and says
                 # why push is off, with the skip reason from the log.
                 text, _ = await h.mcp_call(read, write, 5, "catch_up")
-                assert "Pending notifications" in text and "sid-A" in text
+                assert "Pending notifications" in text and "pull me" in text
                 assert "Live push is disabled" in text
                 assert "not in --channels list" in text
 
