@@ -16,6 +16,7 @@ import pytest
 
 import accounts
 import subspace_protocol as proto
+from _forges import FakeForgejo, forgejo_pr
 from _harness import free_port, gateway_process, server_env, server_process
 from _wsclient import Client as WsClient
 from test_e2e_gateway import Stack, _text
@@ -611,3 +612,85 @@ def test_harness_in_wake_url_and_body(tmp_path: Path, hooks: Hooks) -> None:
     # The harness persists with the session record.
     with server_process(env):
         asyncio.run(second())
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_offline_pr_wake(tmp_path: Path, hooks: Hooks, shared: bool) -> None:
+    """A Codex thread with no handle gets a merge even if its relay was the
+    last one to disconnect. A second subscriber gets the same event live."""
+    path = f"/pr-{shared}/codex"
+    (tmp_path / "accounts.toml").write_text(
+        '[[account]]\nid = "default"\n[[account.webhook]]\n'
+        f'url = "http://127.0.0.1:{hooks.port}/pr-{shared}/{{harness}}"\n'
+        f"grace_seconds = {GRACE}\ncooldown_seconds = 0\n"
+    )
+    port = free_port()
+    subscribe = {
+        "type": proto.SUBSCRIBE_FORGEJO_PR,
+        "owner": "owner",
+        "repo": "repo",
+        "number": 5,
+    }
+    listing = {"type": proto.LIST_FORGEJO_PR_SUBSCRIPTIONS}
+
+    async def scenario() -> None:
+        thread = await WsClient.open(port, MASTER)
+        await thread.send(
+            {"type": proto.REGISTER, "session_id": "thread", "harness": "codex"}
+        )
+        assert (await thread.request(subscribe))["type"] == proto.SUBSCRIBED
+        if shared:
+            peer = await WsClient.open(port, MASTER)
+            await peer.register("peer")
+            assert (await peer.request(subscribe))["type"] == proto.SUBSCRIBED
+        # Order the detach before changing the PR.
+        await thread.register("")
+        await thread.close()
+        fj.set_pr(merged=True, state="closed", merged_by={"login": "alice"})
+        if shared:
+            live = await peer.notify()
+            await peer.ack(live)
+            assert (await peer.request(listing))["items"] == []
+            await peer.close()
+
+        [request] = await hooks.wait_for(path, 1, 5)
+        body = request["body"]
+        assert body["session"] == "thread" and body["harness"] == "codex"
+        assert body["handle"] == "" and "reopen" not in body
+        assert body["pending"] == 1 and "alice" not in json.dumps(body)
+        [item] = body["items"]
+        assert item["kind"] == "pr"
+        # Reconnect without acking. The event is still pending, but even a
+        # restart must not send another wake for it.
+        resumed = await WsClient.open(port, MASTER)
+        await resumed.register("thread")
+        event = await resumed.notify()
+        assert event["meta"]["kind"] == "pr_merged"
+        assert event["id"] == item["id"]
+        if shared:
+            assert event["id"] == live["id"]
+        assert resumed.notifies.empty()
+        await resumed.close()
+
+    async def resume() -> None:
+        await asyncio.sleep(GRACE + 0.5)
+        assert len(hooks.calls(path)) == 1
+        resumed = await WsClient.open(port, MASTER)
+        await resumed.register("thread")
+        event = await resumed.notify()
+        assert event["id"] == hooks.calls(path)[0]["body"]["items"][0]["id"]
+        await resumed.ack(event)
+        assert (await resumed.request(listing))["items"] == []
+        await resumed.close()
+        again = await WsClient.open(port, MASTER)
+        await again.register("thread")
+        assert again.notifies.empty()
+        await again.close()
+
+    with FakeForgejo(5, forgejo_pr(5)) as fj:
+        env = server_env(port, tmp_path, forgejo_url=fj.api_url, poll_seconds="0.25")
+        env["SUBSPACE_TOKEN"] = MASTER
+        with server_process(env):
+            asyncio.run(scenario())
+        with server_process(env):
+            asyncio.run(resume())

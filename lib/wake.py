@@ -34,8 +34,8 @@ def due_at(
     """The earliest time at which the core may send a wake, or None if it must
     not send one.
 
-    ``has_new`` is True if the session has a message that the wake rules
-    count and that no earlier wake covered. ``last_seen`` is when the session
+    ``has_new`` is True for a message or PR event that passes the wake rules
+    and that no earlier wake covered. ``last_seen`` is when the session
     last had a connection; ``sent_at`` is when the last wake was sent, or 0.
     The grace time counts from ``started_at`` (when the core started) at the
     earliest: after a restart, clients need time to connect again.
@@ -104,7 +104,7 @@ def body(
 ) -> dict:
     """The JSON body of a wake. ``session`` is the session id, ``handle`` the
     session's current handle, ``harness`` the agent program of the session.
-    ``items`` describe the scheduled wakes, then the messages oldest first."""
+    ``items`` describe scheduled wakes, messages oldest first, then PR events."""
     return {
         "event": "wake",
         "account": account,

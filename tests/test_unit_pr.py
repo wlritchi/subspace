@@ -1590,6 +1590,36 @@ class TestRefresh:
         # rescheduled on the SAME backoff level (18 min base, jittered), not "now"
         assert tracker.next_poll_at > time.time() + 600
 
+    def test_offline_webhook_keeps_backoff_and_allows_refresh(
+        self, server, tracked, monkeypatch, tmp_path
+    ):
+        tracker, conn, ws, _, calls, _ = tracked
+        key = conn.session_key
+        monkeypatch.delitem(server.CONNECTIONS, key)
+        registry = server.sessions.SessionRegistry(tmp_path)
+        registry.ensure(key, now=1)
+        monkeypatch.setattr(server, "SESSIONS", registry)
+        hook = server.accounts.Webhook("", "https://hooks.invalid/")
+        account = server.accounts.Account(
+            id="default", permissions=frozenset({"pr"}), webhooks=(hook,)
+        )
+        monkeypatch.setattr(server, "_scope", lambda _: account)
+
+        async def body():
+            await asyncio.sleep(0)
+            assert calls == []  # the persisted poll time is still an hour away
+            tracker.client.throttle_until = time.time() + 900
+            await server._handle_refresh(ws, conn, _refresh_msg())
+            assert ws.sent[-1]["reason"].startswith("rate limited until ")
+            tracker.client.throttle_until = None
+            await server._handle_refresh(ws, conn, _refresh_msg())
+            assert ws.sent[-1]["polled"] is True
+            await asyncio.sleep(0.1)
+            assert len(calls) == 1
+
+        anyio.run(lambda: self._run(server, tracker, body))
+        assert tracker.consecutive_no_update == 4
+
     def test_refresh_that_finds_activity_resets_backoff(self, server, tracked):
         tracker, conn, ws, polls, calls, _ = tracked
         polls.append([_event("c:1")])

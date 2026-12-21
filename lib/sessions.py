@@ -81,6 +81,8 @@ class SessionRecord:
     # ordinal that a wake covered.
     wake_sent_at: float = 0.0
     wake_covered: int = 0
+    # A 409 pauses offline PR polling until a connect or an accepted wake.
+    wake_refused: bool = False
     harness: str = DEFAULT_HARNESS
     # The key of the session that this session's conversation moved to, or "".
     # A DM or a mention for this session goes there.
@@ -110,6 +112,7 @@ class SessionRecord:
             last_acked=float(data.get("last_acked", 0.0)),
             wake_sent_at=float(data.get("wake_sent_at", 0.0)),
             wake_covered=int(data.get("wake_covered", 0)),
+            wake_refused=bool(data.get("wake_refused")),
             harness=normalize_harness(data.get("harness")),
             moved_to=str(data.get("moved_to", "")),
         )

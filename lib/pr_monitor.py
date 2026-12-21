@@ -994,6 +994,9 @@ class PRTracker:
         self.subscribers: set[str] = set()
         self.acked: dict[str, set[str]] = {}  # session id -> set of acked event ids
         self.missed: dict[str, int] = {}  # session id -> count of dropped-while-unacked
+        # The last event a webhook covered for each subscriber. A wake does
+        # not ack an event: delivery still waits for the relay.
+        self.wake_through: dict[str, str] = {}
         self.events: list[dict] = []
         self.event_ids: set[str] = set()
         self.snapshot: dict | None = None
@@ -1019,6 +1022,20 @@ class PRTracker:
     def unacked_for(self, session_id: str) -> list[dict]:
         acked = self.acked.get(session_id, set())
         return [e for e in self.events if e["id"] not in acked]
+
+    def wake_ids(self, session_id: str) -> list[str]:
+        """Unacked ids after the last wake, oldest first. Compaction drops a
+        prefix, so if the marker fell out, every remaining event is newer."""
+        through = self.wake_through.get(session_id)
+        acked = self.acked.get(session_id, set())
+        ids = []
+        for event in reversed(self.events):
+            if event["id"] == through:
+                break
+            if event["id"] not in acked:
+                ids.append(event["id"])
+        ids.reverse()
+        return ids
 
     def record(self, events: list[dict]) -> list[dict]:
         """Add not-yet-seen events to memory (dedup by identity-addressed id); return the new ones."""
@@ -1143,6 +1160,7 @@ def save_subscriber(t: PRTracker, session_id: str) -> None:
             {
                 "session_id": session_id,
                 "acked": sorted(t.acked.get(session_id, set())),
+                "wake_through": t.wake_through.get(session_id),
                 "missed": t.missed.get(session_id, 0),
             }
         ),
@@ -1156,6 +1174,8 @@ def rekey_subscriber(t: PRTracker, old: str, new: str) -> bool:
     if old not in t.subscribers or old == new:
         return False
     t.subscribers.discard(old)
+    # A wake for the old session cannot start the new one.
+    t.wake_through.pop(old, None)
     acked = t.acked.pop(old, set())
     missed = t.missed.pop(old, 0)
     if new not in t.subscribers:
@@ -1310,6 +1330,8 @@ def load_trackers(clients) -> list[PRTracker]:
             if session_id:
                 t.subscribers.add(session_id)
                 t.acked[session_id] = set(sub.get("acked", []))
+                if through := sub.get("wake_through"):
+                    t.wake_through[session_id] = through
                 t.missed[session_id] = int(sub.get("missed", 0))  # absent -> 0 (compat)
         # An active tracker is never warm; the reaper self-heals a zero-subscriber
         # tracker whose idle_since is still None (e.g. older on-disk state).

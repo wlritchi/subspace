@@ -134,7 +134,7 @@ def test_account_webhook_wakes_a_session_that_holds_a_handle(
         return 200, b'{"verdict": "queued"}'
 
     monkeypatch.setattr(server, "_post_webhook", post)
-    assert server._message_wake_target(one.key) == (account, hook)
+    assert server._webhook_for(one.key) == (account, hook)
     asyncio.run(server._send_wake(one.key, account, hook, items))
     [body] = bodies
     # The session's own handle, not the handle of the entry (none).
@@ -144,7 +144,7 @@ def test_account_webhook_wakes_a_session_that_holds_a_handle(
     registry.register_handle(
         "bots/one", "named", now=2, is_live=lambda _: False, idle=60
     )
-    assert server._message_wake_target(one.key) == (account, named)
+    assert server._webhook_for(one.key) == (account, named)
 
     # A session that lost its handle keeps the account's webhook. Which messages
     # can wake it is the rule of _wake_items (DMs only).
@@ -152,7 +152,7 @@ def test_account_webhook_wakes_a_session_that_holds_a_handle(
         "bots/two", "named", now=3, is_live=lambda _: False, idle=60, takeover=True
     )
     assert one.handle == ""
-    assert server._message_wake_target(one.key) == (account, hook)
+    assert server._webhook_for(one.key) == (account, hook)
     asyncio.run(server._send_wake(one.key, account, hook, items))
     assert bodies[-1]["session"] == "one" and bodies[-1]["handle"] == ""
 
@@ -544,3 +544,85 @@ def test_reaper_disabled_keeps_everything(server, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "TRACKERS", {t.key: t})
     assert server._reap_idle_trackers(time.time()) == []
     assert t.key in server.TRACKERS
+
+
+def test_pr_wake_covers_only_the_events_in_the_post(server, tmp_path, monkeypatch):
+    monkeypatch.setenv("SUBSPACE_DATA_DIR", str(tmp_path))
+    registry = sessions.SessionRegistry(tmp_path)
+    record = registry.ensure("bots/one", now=1)
+    record.default_threshold = "urgent"
+    key = record.key
+    tracker = _make_tracker(server, subscribers=[key])
+    tracker.record([{"id": str(i), "type": "pr_comment"} for i in range(13)])
+    tracker.acked[key] = {"0"}
+    monkeypatch.setattr(server, "TRACKERS", {tracker.key: tracker})
+    monkeypatch.setattr(server, "SESSIONS", registry, raising=False)
+    hook = accounts.Webhook("", "https://hooks.invalid/{harness}", grace_seconds=0)
+    account = accounts.Account(
+        id="bots", permissions=frozenset({"pr"}), webhooks=(hook,)
+    )
+    monkeypatch.setattr(server, "_scope", lambda _: account)
+    monkeypatch.setattr(server, "_wake_retry_delays", lambda: [0.001])
+    bodies = []
+
+    async def post(url, bearer, body):
+        bodies.append(body)
+        tracker.record([{"id": f"review-{len(bodies)}", "type": "pr_review"}])
+        return (503 if len(bodies) == 1 else 200), b""
+
+    monkeypatch.setattr(server, "_post_webhook", post)
+    asyncio.run(
+        server._send_wake(key, account, hook, [], prs=server._pr_wake_items(key))
+    )
+    # The retry includes the new review. The body limit does not limit coverage.
+    assert [b["pending"] for b in bodies] == [12, 13]
+    assert len(bodies[0]["items"]) == server.wake.MAX_ITEMS
+    assert bodies[0]["items"][0]["id"] == "pr:o/r#1:1"
+    assert tracker.wake_ids(key) == ["review-2"]
+    assert tracker.acked[key] == {"0"}
+    assert len(tracker.unacked_for(key)) == 14
+
+
+@pytest.mark.parametrize("status", [409, 404])
+def test_only_409_pauses_offline_pr_polling(server, tmp_path, monkeypatch, status):
+    monkeypatch.setenv("SUBSPACE_DATA_DIR", str(tmp_path))
+    registry = sessions.SessionRegistry(tmp_path)
+    key = "bots/one"
+    registry.ensure(key, now=1)
+    tracker = _make_tracker(server, subscribers=[key])
+    tracker.record([{"id": "check", "type": "pr_check"}])
+    monkeypatch.setattr(server, "TRACKERS", {tracker.key: tracker})
+    monkeypatch.setattr(server, "SESSIONS", registry, raising=False)
+    monkeypatch.setattr(server, "TOPICS", {}, raising=False)
+    hook = accounts.Webhook("", "https://hooks.invalid/wake", grace_seconds=0)
+    account = accounts.Account(id="bots", permissions=frozenset({"pr"}))
+    monkeypatch.setattr(server, "_scope", lambda _: account)
+    assert not server._poll_for(key)  # no webhook
+    account = accounts.Account(id="bots", webhooks=(hook,))
+    assert not server._poll_for(key)  # no PR permission
+    assert not server._pr_wake_items(key)
+    account = accounts.Account(
+        id="bots", permissions=frozenset({"pr"}), webhooks=(hook,)
+    )
+    assert server._poll_for(key)
+
+    calls = []
+
+    async def post(url, bearer, body):
+        calls.append(body)
+        if len(calls) == 1:
+            return status, b'{"verdict":"done"}'
+        return 200, b""
+
+    monkeypatch.setattr(server, "_post_webhook", post)
+    asyncio.run(server._webhook_loop(key, asyncio.Event()))
+    [body] = calls
+    assert "reopen" not in body
+    assert not server._pr_wake_items(key)
+    assert tracker.unacked_for(key)
+    monkeypatch.setattr(server, "SESSIONS", sessions.SessionRegistry(tmp_path))
+    assert server._poll_for(key) == (status != 409)
+    # A later accepted wake lets a suspended tracker check its due time again.
+    asyncio.run(server._send_wake(key, account, hook, [(1, {"id": "message"})]))
+    assert server._poll_for(key)
+    assert tracker.wake.is_set() == (status == 409)

@@ -19,8 +19,7 @@ It provides two capabilities:
     cadence backs off but is capped during business hours (../lib/pr_schedule.py).
     Updates are cached (content-addressed event ids) and each subscriber tracks
     the ids it has acked; new subscribers join polling without replay. Polling
-    suspends while no
-    subscribed session is connected and resumes on reconnect. A merged PR
+    continues while a subscriber is connected or can be woken. A merged PR
     auto-unsubscribes everyone and stops polling.
 
 Run manually or via systemd --user (see ./README.md). The relay never spawns it.
@@ -702,7 +701,7 @@ def _wake(key: str | None) -> None:
 
 
 def _wake_subscribers(tracker: pr_monitor.PRTracker) -> None:
-    """Wake every connected subscriber of a tracker after new events are appended."""
+    """Wake every subscriber of a tracker after new events are appended."""
     for key in tracker.subscribers:
         _wake(key)
 
@@ -798,11 +797,9 @@ async def _attach(conn: Connection, key: str, session_id: str) -> None:
     conn.topic_truncations.clear()
     conn.delivered.clear()
     WAKE_RETRIES.pop(key, None)
-    SESSIONS.ensure(key, now)
+    SESSIONS.ensure(key, now).wake_refused = False
     SESSIONS.touch(key, now, persist=True)
-    for tracker in TRACKERS.values():
-        if key in tracker.subscribers:
-            tracker.wake.set()  # resume polling for this session's PRs
+    _resume_pr_polling(key)
     if conn.dispatch_task is None:
         conn.dispatch_task = asyncio.create_task(_dispatch_loop(conn))
     else:
@@ -1073,7 +1070,7 @@ async def _handle(websocket) -> None:
     # The check reads the hash files in worker threads, so a slow file delays
     # only the clients that connect now.
     if ACCOUNTS.check_due(CONNECT_CHECK_MIN_SECONDS) and await ACCOUNTS.check():
-        _enforce_scopes()
+        _accounts_changed()
         await _close_invalid_connections()
     auth = ACCOUNTS.authenticate(provided, time.time())
     if auth is None:
@@ -1673,6 +1670,7 @@ async def _subscribe_locked(
     pr_monitor.save_state(
         tracker
     )  # persist so a restart in the gap can't re-idle/reap it
+    tracker.wake_through.pop(key, None)
     tracker.acked[key] = set(tracker.event_ids)  # join without replaying old events
     tracker.missed[key] = 0  # caught up by definition; no truncation to report
     pr_monitor.save_subscriber(tracker, key)
@@ -1702,6 +1700,7 @@ def _unsubscribe(tracker: pr_monitor.PRTracker, key: str) -> None:
     if key in tracker.subscribers:
         skey = tracker.storage_key
         tracker.subscribers.discard(key)
+        tracker.wake_through.pop(key, None)
         tracker.acked.pop(key, None)
         tracker.missed.pop(key, None)
         pr_monitor.delete_subscriber(tracker, key)
@@ -1762,7 +1761,7 @@ async def _handle_refresh(
     reason: str | None = None
     if tracker.terminal:
         reason = "merged" if tracker.merged else "closed or gone"
-    elif not any(_live(k) for k in tracker.subscribers):
+    elif not any(_poll_for(k) for k in tracker.subscribers):
         reason = "no connected subscribers"
     else:
         throttle_until = (
@@ -1936,14 +1935,6 @@ def _webhook_for(key: str) -> tuple[accounts.Account, accounts.Webhook] | None:
     return (account, webhook) if webhook is not None else None
 
 
-def _message_wake_target(
-    key: str,
-) -> tuple[accounts.Account, accounts.Webhook] | None:
-    """The webhook for a message wake: as _webhook_for. A session with no handle
-    wakes only for DMs (see _wake_items)."""
-    return _webhook_for(key)
-
-
 def _wake_items(key: str, after: int) -> list[tuple[int, dict]]:
     """Unacked messages for the session at or above its threshold, with an
     ordinal above ``after``: (ordinal, description) pairs, oldest first.
@@ -2000,6 +1991,19 @@ def _wake_items(key: str, after: int) -> list[tuple[int, dict]]:
     return found
 
 
+def _pr_wake_items(key: str) -> dict[pr_monitor.PRTracker, list[str]]:
+    """Snapshot the events this wake covers. PR subscriptions belong to the
+    session, even without a handle, and have no message threshold."""
+    account = _scope(key)
+    if account is None or "pr" not in account.permissions:
+        return {}
+    return {
+        tracker: ids
+        for tracker in TRACKERS.values()
+        if key in tracker.subscribers and (ids := tracker.wake_ids(key))
+    }
+
+
 def _scheduled_wake_items(key: str) -> list[dict]:
     """The session's scheduled wakes with an occurrence that no webhook POST
     accepted. None if the account lost the schedule permission."""
@@ -2016,7 +2020,7 @@ def _poke_webhook(key: str) -> None:
     if running is not None:
         running[1].set()
         return
-    if _message_wake_target(key) is None:
+    if _webhook_for(key) is None:
         return
     event = asyncio.Event()
     WAKE_TASKS[key] = (asyncio.create_task(_webhook_loop(key, event)), event)
@@ -2027,12 +2031,13 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
     try:
         while True:
             event.clear()
-            target = _message_wake_target(key)
+            target = _webhook_for(key)
             record = SESSIONS.get(key)
             if target is None or record is None:
                 return
             account, webhook = target
             items = _wake_items(key, record.wake_covered)
+            prs = _pr_wake_items(key)
             scheduled = _scheduled_wake_items(key)
             if not scheduled:
                 # The backoff is for the wakes that failed. A later wake
@@ -2047,7 +2052,7 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
                 for due in (
                     wake.due_at(
                         live=_live(key),
-                        has_new=bool(items),
+                        has_new=bool(items or prs),
                         last_seen=record.last_seen,
                         sent_at=record.wake_sent_at,
                         grace=webhook.grace_seconds,
@@ -2074,7 +2079,7 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
                 except TimeoutError:
                     pass
                 continue
-            await _send_wake(key, account, webhook, items, scheduled)
+            await _send_wake(key, account, webhook, items, scheduled, prs)
     except Exception as exc:  # noqa: BLE001 - log; the next poke starts a new task
         # Only the type: the message of an HTTP client error can hold the key.
         print(
@@ -2092,15 +2097,18 @@ async def _send_wake(
     webhook: accounts.Webhook,
     items: list[tuple[int, dict]],
     scheduled: list[dict] | None = None,
+    prs: dict[pr_monitor.PRTracker, list[str]] | None = None,
 ) -> None:
-    """POST one wake for the messages ``items`` and the scheduled wakes
-    ``scheduled``, and try again as the rules allow. Then record what the wake
-    covered. Stop if the session connects in the meantime: it then gets its
-    messages and wakes, and the next disconnect starts the rules again.
+    """POST one wake for messages, PR events and scheduled wakes. Record
+    what the last attempt covered. Stop retrying if the session connects:
+    the relay takes the pending items and the next disconnect starts the
+    rules again.
 
     A scheduled wake that no POST accepted is tried again later, with a
     longer delay each time (see wake.scheduled_retry_delay)."""
     scheduled = scheduled or []
+    prs = prs or {}
+    status = None
     started = time.time()
     accepted = False
     covered: list[tuple[str, float]] = []
@@ -2111,7 +2119,7 @@ async def _send_wake(
         if record is None or _live(key) or record.last_seen > started:
             return
         # Configuration and handle ownership may change during the retry sleep.
-        target = _message_wake_target(key)
+        target = _webhook_for(key)
         if target is None:
             return
         account, webhook = target
@@ -2123,10 +2131,11 @@ async def _send_wake(
             f"{httpx.URL(url).host})"
         )
         if delay:
-            # Messages and wakes can have been acked or added during the delay.
+            # Items can have been acked or added during the delay.
             items = _wake_items(key, record.wake_covered)
+            prs = _pr_wake_items(key)
             scheduled = _scheduled_wake_items(key)
-            if not items and not scheduled:
+            if not items and not scheduled and not prs:
                 return
         # The occurrences that this POST is for. A fire during the POST makes
         # a new one, which needs its own wake.
@@ -2139,6 +2148,11 @@ async def _send_wake(
             [
                 *(wake.scheduled_item(wake_id, due) for wake_id, due in covered),
                 *(item for _, item in items),
+                *(
+                    {"kind": "pr", "id": f"pr:{tracker.storage_key}:{event_id}"}
+                    for tracker, ids in prs.items()
+                    for event_id in ids
+                ),
             ],
         )
         if scheduled:
@@ -2155,13 +2169,14 @@ async def _send_wake(
         note = wake.response_note(content)
         suffix = f" ({note})" if note else ""
         if (detail := wake.done_detail(status, content)) is not None:
-            print(f"subspace: {where} is done; bounced{suffix}", file=sys.stderr)
+            print(f"subspace: {where} is done{suffix}", file=sys.stderr)
             _bounce(key, items, detail)
             break
         if status is not None and 200 <= status < 300:
             print(
                 f"subspace: woke {where} for {len(scheduled)} wake(s) and "
-                f"{len(items)} message(s){suffix}",
+                f"{len(items)} message(s) and {sum(map(len, prs.values()))} "
+                f"PR event(s){suffix}",
                 file=sys.stderr,
             )
             accepted = True
@@ -2177,6 +2192,16 @@ async def _send_wake(
         # The time before the first attempt: a connect during the POST then
         # counts as a connect after the wake.
         record.wake_sent_at = started
+        if status == 409 and record.last_seen <= started:
+            record.wake_refused = True
+        elif accepted and record.wake_refused:
+            record.wake_refused = False
+            _resume_pr_polling(key)
+        for tracker, ids in prs.items():
+            # The relay may have acked the terminal event during the POST.
+            if key in tracker.subscribers:
+                tracker.wake_through[key] = ids[-1]
+                pr_monitor.save_subscriber(tracker, key)
         if items:
             record.wake_covered = max(record.wake_covered, max(o for o, _ in items))
         SESSIONS.persist(record)
@@ -3145,12 +3170,7 @@ def _finalize_terminal(tracker: pr_monitor.PRTracker, session_id: str) -> None:
         and tracker.terminal_id
         and tracker.terminal_id in tracker.acked.get(session_id, set())
     ):
-        tracker.subscribers.discard(session_id)
-        tracker.acked.pop(session_id, None)
-        tracker.missed.pop(session_id, None)
-        pr_monitor.delete_subscriber(tracker, session_id)
-        if not tracker.subscribers:
-            _remove_tracker(tracker.storage_key)
+        _unsubscribe(tracker, session_id)
 
 
 def _poll_delay(tracker: pr_monitor.PRTracker) -> float:
@@ -3246,11 +3266,19 @@ async def _credential_check_loop() -> None:
             print(f"subspace: credential check failed: {exc!r}", file=sys.stderr)
 
 
+def _accounts_changed() -> None:
+    _enforce_scopes()
+    for topic in TOPICS.values():
+        _wake_topic_members(topic)
+    # A new webhook can enable polling and cover events already on disk.
+    for tracker in TRACKERS.values():
+        tracker.wake.set()
+        _wake_subscribers(tracker)
+
+
 async def _check_credentials() -> None:
     if await ACCOUNTS.check():
-        _enforce_scopes()
-        for topic in TOPICS.values():
-            _wake_topic_members(topic)
+        _accounts_changed()
     # Each time, also with no change: a credential can expire.
     await _close_invalid_connections()
 
@@ -3282,12 +3310,30 @@ async def _wait_or_wake(tracker: pr_monitor.PRTracker, seconds: float) -> None:
         pass
 
 
+def _resume_pr_polling(key: str) -> None:
+    for tracker in TRACKERS.values():
+        if key in tracker.subscribers:
+            tracker.wake.set()
+
+
+def _poll_for(key: str) -> bool:
+    """Does this subscriber keep the PR active? A 409 pauses polling for
+    this subscriber without blocking later wakes."""
+    if _live(key):
+        return True
+    record = SESSIONS.get(key)
+    if record is None or record.wake_refused:
+        return False
+    target = _webhook_for(key)
+    return target is not None and "pr" in target[0].permissions
+
+
 async def _tracker_loop(tracker: pr_monitor.PRTracker) -> None:
-    """Poll a PR while at least one subscriber is connected; suspend otherwise."""
-    while True:
-        if not any(_live(k) for k in tracker.subscribers):
+    """Poll a PR while a subscriber is connected or can be woken."""
+    while not tracker.terminal:
+        if not any(_poll_for(k) for k in tracker.subscribers):
             tracker.wake.clear()
-            await tracker.wake.wait()  # resumed when a subscribed session reconnects
+            await tracker.wake.wait()
             continue
         # Honor the persisted next-poll time, so a server restart or flap doesn't
         # stampede GitHub: each tracker waits out the remainder of its backoff.
@@ -3383,8 +3429,6 @@ async def _tracker_loop(tracker: pr_monitor.PRTracker) -> None:
                 )
         tracker.next_poll_at = time.time() + delay
         pr_monitor.save_state(tracker)
-        if tracker.terminal:  # merged: deliver the final event, then stop polling
-            return
 
 
 async def _send(websocket, msg_type: str, request: dict, **fields: object) -> None:

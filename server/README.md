@@ -39,8 +39,9 @@ until)` asks the server to deliver `prompt` to the session later: once, or on
   results reach subscribers as normal events, and a refresh that finds nothing does
   not deepen the backoff. Events have
   content-addressed ids and each subscriber tracks the ids it has acked; new
-  subscribers join without replay; polling suspends when no subscribed session is
-  connected; a merged PR auto-unsubscribes everyone. When the last subscriber
+  subscribers join without replay. Polling continues while a subscriber is
+  connected or eligible for a webhook wake. A merge stops polling and each
+  subscriber leaves when it acknowledges the merge. When the last subscriber
   unsubscribes, the tracker is kept warm for `SUBSPACE_PR_WARM_TTL_SECONDS`
   so a quick re-subscribe reuses its cached state instead of re-fetching a baseline.
   Requires `GITHUB_TOKEN` in the server's environment.
@@ -244,14 +245,15 @@ and Forgejo tokens can see. Do not give it to an account that you do not trust
 with those repositories.
 
 A webhook wakes an agent that is offline. An entry with a `handle` applies to
-the session that holds that handle. An entry with no `handle` applies to each
-session in the account that holds a handle, if no entry names its handle. When a
+the session that holds that handle. An entry with no `handle` covers every
+other session in the account, including those without a handle. Sessions
+without a handle wake for DMs but skip channel messages. When a
 message at or above the session's threshold arrives for the session, and the
 session has had no connection for the grace time, the server POSTs a JSON body
 that names the session (`session`, `handle`, `harness`) and lists the messages
 (ids, sender, context, level; not the text) to the URL. The agent then pulls as
 usual. The harness is the agent program that the client names at `register`,
-such as `agy`; it is `claude-code` if the client names none. The server replaces
+such as `codex` or `agy`. It defaults to `claude-code`. The server replaces
 the text `{harness}` in `url` with the session's harness, so one account webhook
 can send each harness to its own path
 (`https://hyperspace.example/v1/wake/{harness}`).
@@ -264,6 +266,13 @@ with `subPath`), and a new key takes effect without a restart. `key` puts the
 key in the accounts file itself. See "Webhook wake-up" in
 `docs/specs/2026-10-10-remote-agent-mcp.md` and
 `docs/specs/2026-10-28-launcher-wake.md`.
+
+Each new GitHub or Forgejo PR event can wake a subscriber, with or without a
+handle. The webhook lists the notification id as `{"kind": "pr", "id": …}`.
+The message grace time, cooldown and retries apply. The relay still receives
+and acknowledges the event on reconnect. A PR event never asks to reopen a
+done session. After a `409` refusal the session no longer keeps PR polling
+active until it reconnects or a later wake succeeds.
 
 A scheduled wake that comes due for a session with no connection also starts a
 wake, whether or not the session holds a handle, and does not wait for the

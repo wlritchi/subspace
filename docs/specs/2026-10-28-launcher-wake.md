@@ -69,17 +69,15 @@ the wake of a session of a different harness to the wrong path, and hyperspace
 answers `404`.
 
 A session that holds a handle wakes for its messages in channels and DMs. A
-session with no handle wakes for **DM messages only**. A session whose handle
-another session took keeps its channel memberships and unread messages, so
+session with no handle wakes for DMs and skips channel messages. A session
+that lost its handle keeps its channel memberships and unread messages, so
 without this rule each old run would resume for every `@here` in its channels.
 It keeps its DM threads too, but a new message reaches an old thread only when a
 sender addresses the session by its id (`session:<id>`, see the identity spec).
 That is the case this rule is for: a session can DM another session in its
 account by id, for example to ask an old session to accept a handoff, and the
 wake starts it although it has no handle. The wake body then has
-`"handle": ""`. The account webhook itself does not depend on a handle, so a
-later change can let other events (PR events, callbacks) wake a session with no
-handle.
+`"handle": ""`. PR subscriptions and scheduled wakes also work without a handle.
 
 **Body.** The wake body gets `session`, the session id. `handle` is the
 session's current handle, not the webhook entry's. A receiver should use
@@ -291,43 +289,43 @@ records an explicit reopen (status `ready`, source agent, session `by`, note
 not done, it ignores `reopen`. The wake credential needs the `reopen` scope as
 well as `wake`; without it, hyperspace answers `403`, which subspace only logs.
 
-## Later: events other than messages
+## PR events
 
-This spec wakes a session only for messages. Wakes for other events will follow,
-with the same rules (offline, threshold, grace, cooldown, covered):
+A session subscribes to a GitHub or Forgejo PR by session id. Each unacked
+event can wake it, regardless of its handle or message threshold. The wake
+uses the same grace time, cooldown and retries as a message. It lists the
+notification id in `{"kind": "pr", "id": …}` and carries no PR text. A PR
+event never requests a reopen. Scheduled wakes have
+[their own rules](2026-12-15-scheduled-wakes.md).
 
-- GitHub and Forgejo PR events;
-- cron-style wake-ups that the subspace server holds;
-- Slack messages in followed channels, threads, and DMs;
-- scopes that a private deployment adds as plugins.
+The subscriber file records the last event covered by a wake, separately
+from the ids the relay acknowledged. A retry takes a fresh snapshot. An event
+that arrives during the last POST still needs a wake. The relay receives
+unacked events on reconnect, including events a wake covered.
 
-Slack and plugin scopes have their own sender and recipient identities. Thus
-subspace will probably need a more pluggable message and event model. This spec
-does not design it. Its parts are not specific to messages: the account webhook
-also matches a session with no handle, the wake body lists pointers by
-`context`, and delivery at resume takes the held items that pass the threshold,
-whatever their kind.
-
-**PR polling.** Today the core polls a PR only while a subscriber is connected
-(`_tracker_loop`), so it does not see an event for an offline session. With PR
-event wakes, a subscriber that has a webhook counts as connected for this check,
-unless the last wake of that session got a `409`. The core uses the webhook's
-answer, not a copy of the hyperspace state. A `409` refuses that wake only, so
-message wakes continue after it; a later accepted wake, or a connect, makes the
-session count for polling again. The cost is one polled event for each `done`
-session. The session expiry (30 days) limits the rest.
+**PR polling.** A subscriber with a webhook keeps the existing poll schedule
+active while offline unless its wake got a `409`. The core uses the webhook's
+answer to decide when to pause. Other subscribers can keep the tracker
+active. A `409` refuses that wake only. A later accepted wake or a connection
+makes the session count for polling again. Session expiry (30 days by
+default) removes old subscriptions.
 
 Only `409` has this effect: it says that the session's state refuses the wake.
 Other refusals (`401`, `403`, `404`) are usually configuration errors that an
 operator corrects. An infrastructure failure does not cause a `409`: a runner
 that stops keeps its leases, so its wakes wait as requests, and a hyperspace
 server that stops gives errors that the core tries again. Thus no sender needs
-to force a wake; a sender that must reach a `done` session uses `reopen` (see
-"Not in this spec").
+to force a wake. A sender that must reach a `done` session uses `reopen` (see
+"Done sessions").
+
+## Later: other events
+
+Slack messages in followed channels, threads and DMs, and scopes that private
+deployments add as plugins, have their own sender and recipient identities.
+This spec leaves their design open.
 
 ## Not in this spec
 
-- Notices to the sender, and `reopen` for a `done` session.
 - Session ids as the primary identity in subspace. This design does not depend
   on handles, so it does not block that change.
 - Starting a runner that does not run (scale to zero).
