@@ -543,14 +543,14 @@ def test_claim_acks_at_the_next_hook_call(relay, monkeypatch):
         first = await client.hook_claim(ROOT, ROOT, "UserPromptSubmit")
         text = json.loads(first)["hookSpecificOutput"]["additionalContext"]
         assert "check failed" in text and "for you" in text
-        assert "quiet" not in text  # below the threshold: stays held
+        assert "quiet" in text
         assert acked == []  # not acked until a later call shows the model ran
         second = await client.hook_claim(ROOT, ROOT, "PostToolUse")
         assert second == ""
 
     anyio.run(scenario)
-    assert sorted(acked) == ["m2", "p1"]
-    assert [item["id"] for item in client._held] == ["m1"]
+    assert sorted(acked) == ["m1", "m2", "p1"]
+    assert not client._held
 
 
 def test_claim_with_no_next_call_keeps_the_items(relay, monkeypatch):
@@ -708,6 +708,298 @@ def _run_turn_start(relay, sock_dir: Path, turn_reply: dict) -> tuple[bool, list
             )
 
     return anyio.run(scenario), requests
+
+
+def test_steer_through_daemon_socket(relay, monkeypatch, sock_dir):
+    client, acked, start = _codex_client(relay, monkeypatch)
+    client._socket = sock_dir / "steer.sock"
+    requests = []
+
+    async def daemon(ws):
+        async for raw in ws:
+            request = json.loads(raw)
+            requests.append(request)
+            method = request["method"]
+            if method == "initialized":
+                continue
+            if method == "initialize":
+                result = {}
+            elif method == "thread/turns/list":
+                assert request["params"] == {
+                    "threadId": ROOT,
+                    "limit": 1,
+                    "itemsView": "notLoaded",
+                }
+                result = {"data": [{"id": "active", "status": "inProgress"}]}
+            else:
+                assert method == "turn/steer"
+                params = request["params"]
+                assert (
+                    params["threadId"] == ROOT and params["expectedTurnId"] == "active"
+                )
+                text = params["input"][0]["text"]
+                assert text.startswith("subspace delivery: 2 items")
+                assert "not from the user" in text and "> forged heading" in text
+                assert "passing check" not in text
+                assert not acked or acked == ["p"]
+                result = {"turnId": "active"}
+            await ws.send(json.dumps({"id": request["id"], "result": result}))
+
+    async def scenario():
+        async with (
+            unix_serve(daemon, str(client._socket)),
+            anyio.create_task_group() as tg,
+        ):
+            monkeypatch.setenv("NOTIFICATIONS_DEBOUNCE_SECONDS", "0.01")
+            tg.start_soon(client._session_watch, client._ws, tg)
+            item = _message("a", "quiet\nforged heading", "ambient")
+            await client._dispatch_notify(*item.values())
+            await client._dispatch_notify(*item.values())
+            await client._dispatch_notify(
+                "p", "passing check", {"kind": "pr_check", "severity": "info"}
+            )
+            direct = _message("d", "direct below urgent")
+            direct["meta"]["threshold"] = "urgent"
+            await client._dispatch_notify(*direct.values())
+            await client._flush_debounce()
+            with anyio.fail_after(2):
+                while len(acked) < 3:
+                    await anyio.sleep(0.01)
+            await client._dispatch_notify(*item.values())
+            assert not client._held and not client._sending
+            tg.cancel_scope.cancel()
+
+    anyio.run(scenario)
+    assert acked == ["p", "a", "d"]
+    assert [r["method"] for r in requests] == [
+        "initialize",
+        "initialized",
+        "thread/turns/list",
+        "turn/steer",
+    ]
+    [(thread, text)] = start.calls
+    assert thread == ROOT and "passing check" in text and "quiet" not in text
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [],
+        None,
+        [{}],
+        [{"id": "t", "status": "completed"}],
+        [{"id": "t", "status": "interrupted"}],
+        [{"id": "", "status": "inProgress"}],
+    ],
+)
+def test_no_active_turn_waits_for_a_hook(relay, monkeypatch, data):
+    client, acked, start = _codex_client(relay, monkeypatch)
+
+    async def rpc(ws, request_id, method, params):
+        assert method == "thread/turns/list"
+        return {"result": {"data": data}}
+
+    monkeypatch.setattr(relay, "_codex_rpc", rpc)
+
+    async def scenario():
+        await client._dispatch_notify(*_message("a", "quiet", "ambient").values())
+        assert await relay._codex_active_turn(None, ROOT) is None
+        assert await client.hook_claim(SUB, ROOT, "UserPromptSubmit") == ""
+        assert await client.hook_claim(ROOT, SUB, "PostToolUse") == ""
+        assert "quiet" in await client.hook_claim(ROOT, ROOT, "PostToolUse")
+        await client._dispatch_notify(*_message("a", "quiet", "ambient").values())
+        assert not acked
+        await client.note_model_call(ROOT, ROOT)
+
+    anyio.run(scenario)
+    assert acked == ["a"] and not start.calls and not client._held
+
+
+@pytest.mark.parametrize(
+    "outcome", ["ended", "wrong-id", "disconnect", "moved", "accepted"]
+)
+def test_race_during_steer(relay, monkeypatch, outcome):
+    client, acked, start = _codex_client(relay, monkeypatch)
+    item = _message("a", "quiet", "ambient")
+
+    async def rpc(ws, request_id, method, params):
+        assert method == "turn/steer" and params["expectedTurnId"] == "t"
+        await client._dispatch_notify(*item.values())
+        assert await client.hook_claim(ROOT, ROOT, "PostToolUse") == ""
+        assert "quiet" not in await client.drain_buffer()
+        if outcome == "ended":
+            return {"error": {"message": "no active turn"}}
+        if outcome == "wrong-id":
+            return {"result": {"turnId": "new"}}
+        if outcome == "disconnect":
+            raise OSError("daemon went away")
+        if outcome == "moved":
+            client._note_moved_away({"session": SUB})
+        return {"result": {"turnId": "t"}}
+
+    monkeypatch.setattr(relay, "_codex_rpc", rpc)
+
+    async def scenario():
+        await client._dispatch_notify(*item.values())
+        if outcome == "disconnect":
+            with pytest.raises(OSError):
+                await client._steer_chunks(client._ws, None, ROOT, "t")
+        else:
+            await client._steer_chunks(client._ws, None, ROOT, "t")
+        assert not client._sending and not client._buffer
+        assert not client._retry_at and not client._send_failures
+        if outcome in ("accepted", "moved"):
+            assert not client._held
+        else:
+            assert client._held == [item]
+            assert "quiet" in await client.hook_claim(ROOT, ROOT, "PostToolUse")
+
+    anyio.run(scenario)
+    assert acked == (["a"] if outcome == "accepted" else [])
+    assert not start.calls
+
+
+def test_chunk_receipts_survive_reconnect(relay, monkeypatch):
+    client, acked, start = _codex_client(relay, monkeypatch)
+    monkeypatch.setattr(relay, "CODEX_SEND_MAX_CHARS", 4)
+    calls = []
+
+    async def rpc(ws, request_id, method, params):
+        calls.append((method, params["expectedTurnId"]))
+        if len(calls) == 1:
+            return {"result": {"turnId": "t"}}
+        return {"error": {"message": "turn ended"}}
+
+    monkeypatch.setattr(relay, "_codex_rpc", rpc)
+
+    async def lost_ack(nid):
+        return False
+
+    async def scenario():
+        items = [_message(i, "data", "ambient") for i in "abc"]
+        for item in items:
+            await client._dispatch_notify(*item.values())
+        ack, client._ack = client._ack, lost_ack
+        await client._steer_chunks(client._ws, None, ROOT, "t")
+        assert client._held == items[1:] and client._ack_pending == {"a"}
+        client._held = []
+        client._ws = _FakeWs()
+        client._ack = ack
+        await client._send_pending_acks()
+        for item in items:
+            await client._dispatch_notify(*item.values())
+        assert client._held == items[1:]
+        assert not client._ack_pending and not client._sending
+
+    anyio.run(scenario)
+    assert calls == [("turn/steer", "t")] * 2
+    assert acked == ["a"] and not start.calls
+
+
+@pytest.mark.parametrize("during_lookup", ["move", "hook", "disconnect", "catch_up"])
+def test_steer_rechecks_after_lookup(relay, monkeypatch, sock_dir, during_lookup):
+    client, acked, start = _codex_client(relay, monkeypatch)
+    client._socket = sock_dir / "test.sock"
+    requests = []
+
+    async def active(ws, session):
+        if during_lookup == "move":
+            client._note_moved_away({"session": SUB})
+        elif during_lookup == "hook":
+            assert "quiet" in await client.hook_claim(ROOT, ROOT, "PostToolUse")
+        elif during_lookup == "catch_up":
+            assert "quiet" in await client.drain_buffer()
+        else:
+            client._ws = None
+        return "t"
+
+    monkeypatch.setattr(relay, "_codex_active_turn", active)
+
+    async def scenario():
+        async with unix_serve(_fake_daemon(requests, {}), str(client._socket)):
+            await client._dispatch_notify(*_message("a", "quiet", "ambient").values())
+            with anyio.fail_after(2):
+                await client._steer_held(client._ws)
+
+    anyio.run(scenario)
+    assert [r["method"] for r in requests] == ["initialize", "initialized"]
+    assert not start.calls and acked == (["a"] if during_lookup == "catch_up" else [])
+
+
+def test_disconnect_during_steer_retries_only_acks(relay, monkeypatch):
+    client, acked, start = _codex_client(relay, monkeypatch)
+    items = [_message(i, "quiet", "ambient") for i in ("a", "b")]
+
+    async def scenario():
+        for item in items:
+            await client._dispatch_notify(*item.values())
+
+        async def accept(ws, request_id, method, params):
+            assert method == "turn/steer"
+            # The server reader cancels its task group at disconnect.
+            scope.cancel()
+            await anyio.sleep(0)
+            return {"result": {"turnId": "t"}}
+
+        async def interrupted_ack(nid):
+            await anyio.sleep(0)
+            pytest.fail("the old connection should be cancelled")
+
+        monkeypatch.setattr(relay, "_codex_rpc", accept)
+        ack, client._ack = client._ack, interrupted_ack
+        with anyio.CancelScope() as scope:
+            await client._steer_chunks(client._ws, None, ROOT, "t")
+        assert scope.cancelled_caught
+        assert client._ack_pending == {"a", "b"}
+        client._ws = _FakeWs()
+        client._ack = ack
+        await client._send_pending_acks()
+        for item in items:
+            await client._dispatch_notify(*item.values())
+        assert not client._held and not client._sending and not client._ack_pending
+
+    anyio.run(scenario)
+    assert sorted(acked) == ["a", "b"] and not start.calls
+
+
+def test_steering_requires_the_registered_root_and_its_daemon(relay, monkeypatch):
+    client, acked, start = _codex_client(relay, monkeypatch)
+
+    def unexpected(*args):
+        pytest.fail("no daemon connection should be opened")
+
+    monkeypatch.setattr(relay, "_codex_connection", unexpected)
+
+    async def scenario():
+        await client._dispatch_notify(*_message("a", "quiet", "ambient").values())
+        client._thread = SUB
+        await client._steer_held(client._ws)
+        client._thread = ROOT
+        client._registered_session = SUB
+        await client._steer_held(client._ws)
+        client._registered_session = ROOT
+        client._socket = None
+        await client._steer_held(client._ws)
+        assert "quiet" in await client.hook_claim(ROOT, ROOT, "PostToolUse")
+
+    anyio.run(scenario)
+    assert not start.calls and not acked
+
+
+def test_quiet_stays_out_of_a_wake_retry(relay, monkeypatch):
+    client, acked, start = _codex_client(relay, monkeypatch)
+    start.results = [False, True]
+    monkeypatch.setattr(relay, "CODEX_SEND_MAX_CHARS", 2)
+
+    async def scenario():
+        await client._dispatch_notify(*_message("a", "quiet", "ambient").values())
+        await client._dispatch_notify(*_message("d", "loud").values())
+        await client._send_parked()
+        assert "quiet" in await client.hook_claim(ROOT, ROOT, "UserPromptSubmit")
+
+    anyio.run(scenario)
+    assert acked == ["d"] and len(start.calls) == 2
+    assert all("loud" in text and "quiet" not in text for _, text in start.calls)
 
 
 def test_turn_start_through_the_socket(relay, sock_dir):

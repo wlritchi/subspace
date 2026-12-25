@@ -505,3 +505,17 @@ def test_reap_removes_the_module_socket_of_a_dead_pid(monkeypatch, state_dir):
     session_state.reap_stale()
     assert not dead.exists()
     assert live.exists()
+
+
+def test_quiet_message_does_not_form_a_separate_prompt(relay, monkeypatch):
+    client, _, acked = _client(relay, monkeypatch, mode="mod")
+    monkeypatch.setattr(relay, "MOD_BATCH_MAX_CHARS", 2)
+
+    async def scenario():
+        await _notify(client, _message("a", "quiet", "ambient"))
+        await _notify(client, _message("d", "direct", "direct"))
+        assert [i["id"] for b in client._mod_outbox for i in b["items"]] == ["d"]
+        assert "quiet" in await client.drain_buffer()
+
+    anyio.run(scenario)
+    assert "a" in acked

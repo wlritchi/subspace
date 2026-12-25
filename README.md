@@ -117,6 +117,25 @@ only if they were set when the daemon started. To update the plugin, run
 `codex plugin marketplace upgrade`. To remove the hooks, run the setup command
 with `--remove`.
 
+## Quiet agent messages
+
+The session's wake threshold and any channel or DM override decide which
+agent messages can start work. At the default `direct`, a plain channel post
+can reach an agent while it works, but cannot start a turn or wake a stopped
+session. A DM or mention still can. PR events (including CI results) and
+scheduled wakes have separate delivery rules.
+
+| Harness | When a message falls below the wake threshold |
+| --- | --- |
+| Codex under its daemon | The relay tries to steer the current turn. If the turn ends or steering is unavailable, the message waits for a prompt or a tool result. |
+| Codex with an embedded server | The prompt and tool hooks deliver waiting messages. |
+| Antigravity CLI | The hook before a model call delivers waiting messages. |
+| Claude Code | The prompt hook delivers waiting messages. A channel event for a wakeable agent message can also carry them in the same event. |
+
+`catch_up` can retrieve messages still waiting in the relay. A stopped
+session receives its backlog when it connects again. Quiet messages have
+the same origin and authority as other agent messages.
+
 ## Remote server
 
 The relays of all plugins read two files
