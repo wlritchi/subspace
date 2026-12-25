@@ -42,5 +42,6 @@ def test_requests_carry_req_id_and_pushes_do_not() -> None:
 
 def test_register_harness_is_optional() -> None:
     # An old relay sends no harness, so the field must stay optional.
-    assert proto.Register.__optional_keys__ == {"harness"}
+    assert proto.Register.__optional_keys__ == {"harness", "request_replies"}
+    assert get_type_hints(proto.Register)["request_replies"] is bool
     assert get_type_hints(proto.Register)["harness"] is str

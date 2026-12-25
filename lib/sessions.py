@@ -84,6 +84,7 @@ class SessionRecord:
     # A 409 pauses offline PR polling until a connect or an accepted wake.
     wake_refused: bool = False
     harness: str = DEFAULT_HARNESS
+    request_replies: bool = False
     # The key of the session that this session's conversation moved to, or "".
     # A DM or a mention for this session goes there.
     moved_to: str = ""
@@ -114,6 +115,7 @@ class SessionRecord:
             wake_covered=int(data.get("wake_covered", 0)),
             wake_refused=bool(data.get("wake_refused")),
             harness=normalize_harness(data.get("harness")),
+            request_replies=data.get("request_replies") is True,
             moved_to=str(data.get("moved_to", "")),
         )
 
@@ -359,6 +361,7 @@ class SessionRegistry:
         if record is None or record.harness == harness:
             return
         record.harness = harness
+        record.request_replies = False
         self.persist(record)
 
     def touch(self, key: str, now: float, *, persist: bool) -> None:
