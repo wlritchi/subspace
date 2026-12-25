@@ -88,6 +88,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
 import agy_state
 import channel_detect
+import claude_replies
 import codex_daemon
 import connection
 import messaging
@@ -310,6 +311,7 @@ class DaemonClient:
 
     # The harness that the relay names in its register frame, for the wake.
     harness = "claude-code"
+    claude_inbox: claude_replies.Inbox | None = None
     # True if the harness has plugin options (server_url, token) that the
     # credential errors can name.
     plugin_options = True
@@ -681,6 +683,8 @@ class DaemonClient:
     def _discard_session_buffers(self) -> None:
         """Forget the earlier session's local items. They are unacked, so the
         server still has them under that session."""
+        if self.claude_inbox:
+            self.claude_inbox.clear()
         self._buffer = {}
         self._held = []
         self._pending_debounce = []
@@ -954,13 +958,34 @@ class DaemonClient:
             return batch
         return None
 
-    async def mod_next(self, session_id: str, wait: float) -> tuple[dict, dict | None]:
+    async def mod_next(
+        self, session_id: str, wait: float, *, replies: bool = False
+    ) -> tuple[dict, dict | None]:
         """A long poll of the module: (reply, leased batch). Waits up to `wait`
         seconds for a batch or for a mode change."""
         await self.mod_attach()
         deadline = time.monotonic() + max(0.0, min(wait, MOD_POLL_MAX_SECONDS))
-        batch = self._mod_lease(session_id)
-        while batch is None and self._mode in (None, "mod"):
+        inbox = self.claude_inbox if replies and request_replies.command() else None
+        # A channel notification is one-way. Even in channel mode, use
+        # the module's submit result for durable replies.
+        while True:
+            if inbox and "immediate" in inbox.hints:
+                result = await inbox.batch(session_id)
+                if result:
+                    # Claude passes the raw module text to UserPromptSubmit.
+                    # The same envelope as ordinary batches keeps this prompt
+                    # from draining a queued reply.
+                    result["text"] = mod_prompt_text(
+                        [{"meta": {"kind": "request_reply"}, "content": result["text"]}]
+                    )
+                    return {
+                        "mode": self._mode,
+                        "session_id": session_id,
+                        "batch": result,
+                    }, None
+            batch = self._mod_lease(session_id)
+            if batch or (not inbox and self._mode not in (None, "mod")):
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -968,12 +993,13 @@ class DaemonClient:
             with anyio.move_on_after(remaining):
                 await event.wait()
             self._mod_seen = time.monotonic()
-            batch = self._mod_lease(session_id)
         reply: dict = {
             "mode": self._mode,
             "session_id": self._registered_session,
             "batch": None,
         }
+        if inbox:
+            reply["replies"] = True
         if batch is not None:
             reply["batch"] = {
                 "id": batch["batch"],
@@ -985,6 +1011,8 @@ class DaemonClient:
     def mod_renew(self, batch_id) -> bool:
         """The module still submits the batch: extend its lease."""
         self._mod_seen = time.monotonic()
+        if self.claude_inbox and isinstance(batch_id, str):
+            return self.claude_inbox.renew(batch_id)
         batch = self._mod_find(batch_id)
         if batch is None:
             return False
@@ -1111,7 +1139,9 @@ class DaemonClient:
             if not math.isfinite(wait):
                 wait = 0.0
             session_id = query.get("session", [""])[0]
-            reply, leased = await self.mod_next(session_id, wait)
+            reply, leased = await self.mod_next(
+                session_id, wait, replies=query.get("replies") == ["1"]
+            )
             return 200, reply, leased
         if method != "POST":
             return 405, {"error": "method not allowed"}, None
@@ -1122,6 +1152,17 @@ class DaemonClient:
         if not isinstance(payload, dict):
             return 400, {"error": "the body is not a JSON object"}, None
         batch_id = payload.get("batch")
+        if self.claude_inbox and isinstance(batch_id, str):
+            # Reply ids are local one-use handles. The Hyperspace ticket
+            # and claim never go to the hooks module or the model.
+            if url.path == "/ack":
+                accepted = self.claude_inbox.accept(
+                    self._registered_session or "", "mod", batch_id
+                )
+                return 200, {"acked": int(accepted)}, None
+            if url.path == "/release":
+                offer = self.claude_inbox.offers.pop(("mod", batch_id), None)
+                return 200, {"released": offer is not None}, None
         if url.path == "/renew":
             return 200, {"renewed": self.mod_renew(batch_id)}, None
         if url.path == "/ack":
@@ -1171,7 +1212,10 @@ class DaemonClient:
                 await self._serve_hook(stream)
         except Exception as exc:  # noqa: BLE001
             # A hook failure must not take the relay down.
-            print(f"subspace relay: hook request failed ({exc!r})", file=sys.stderr)
+            print(
+                f"subspace relay: hook request failed ({type(exc).__name__})",
+                file=sys.stderr,
+            )
 
     async def _serve_hook(self, stream) -> None:
         lines = BufferedByteReceiveStream(stream)
@@ -1185,9 +1229,15 @@ class DaemonClient:
         if kind == "resume":
             await self.expect_prompt(str(request.get("session_id") or ""))
             return
+        session = str(request.get("session_id") or "")
+        inbox = self.claude_inbox
+        if kind in ("prompt", "pull") and inbox:
+            key = request.get("key")
+            if isinstance(key, str):
+                inbox.accept(session, kind, key)
+            return
         if kind not in ("claim", "quiet"):
             return
-        session = str(request.get("session_id") or "")
         if self._claim_open:
             await stream.send(_claimed_reply([]))
             return
@@ -1198,14 +1248,26 @@ class DaemonClient:
                 items = self._claim_held(session)
             else:
                 items = await self.claim(session)
-            await stream.send(_claimed_reply(items))
-            if not items:
+            prompt_id = request.get("prompt_id")
+            reply = None
+            if inbox and inbox.hints and isinstance(prompt_id, str) and prompt_id:
+                reply = await inbox.prompt(
+                    session, prompt_id, wake=request.get("wake") is True
+                )
+                # /resume or a move can discard the ordinary items too
+                # while the CLI is checking this host's lease.
+                if session != self._registered_session or session in self._moved_away:
+                    items = []
+            await stream.send(_claimed_reply(items, reply))
+            if not items and not reply:
                 if kind == "claim":
                     self._release_hold()
                 settled = True
                 return
             done = await _read_ipc_line(lines, IPC_DONE_SECONDS)
             if done is not None and done.get("type") == "done":
+                if reply and inbox:
+                    inbox.written(session, prompt_id)
                 await self.confirm_claim()
                 if kind == "quiet":
                     self._resumed = []
@@ -1619,6 +1681,8 @@ class DaemonClient:
             finally:
                 self._attempts += 1
                 self._ws = None
+                if self.claude_inbox:
+                    self.claude_inbox.hints.clear()
                 # The registered id stays: the reconnect compares the id it
                 # registers with it, and treats a different one as a session
                 # change (discard, hold), as the watcher would have.
@@ -1772,7 +1836,8 @@ class DaemonClient:
                     "harness": self.harness,
                     **(
                         {"request_replies": True}
-                        if isinstance(self, CodexClient) and request_replies.command()
+                        if callable(getattr(self, "reply_hint", None))
+                        and request_replies.command()
                         else {}
                     ),
                 }
@@ -1796,7 +1861,10 @@ class DaemonClient:
                         continue  # an earlier session's item; unacked under it
                     meta = msg.get("meta") or {}
                     if meta.get("kind") == "request_reply":
-                        if isinstance(self, CodexClient) and frame_session:
+                        if (
+                            callable(getattr(self, "reply_hint", None))
+                            and frame_session
+                        ):
                             self.reply_hint(frame_session, msg.get("id"), meta)
                         continue
                     await self._dispatch_notify(
@@ -1847,13 +1915,15 @@ def _hook_expected() -> bool:
     return age is None or age < START_HOLD_MAX_AGE_SECONDS
 
 
-def _claimed_reply(items: list[dict]) -> bytes:
+def _claimed_reply(items: list[dict], request_reply: str | None = None) -> bytes:
     """The answer to a hook's claim: the claimed contents, one line of JSON."""
     reply = {
         "type": "claimed",
         "count": len(items),
         "content": "\n\n".join(item["content"] for item in items),
     }
+    if request_reply:
+        reply["request_reply"] = request_reply
     return json.dumps(reply).encode() + b"\n"
 
 
@@ -3300,6 +3370,77 @@ async def codex_claim(session: str = "", event: str = "") -> str:
     return await DAEMON.hook_claim(thread_id, session, event)
 
 
+class ClaudeClient(DaemonClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.claude_inbox = claude_replies.Inbox(self._current)
+        self._reply_channel = anyio.Event()
+
+    def _current(self, session: str) -> bool:
+        return bool(
+            session
+            and session == self._registered_session
+            and session not in self._moved_away
+            and session == session_state.effective_session_id()[0]
+        )
+
+    def reply_hint(self, session: str, nid: str, meta: dict) -> None:
+        if self.claude_inbox.hint(session, nid, meta):
+            self._wake_mod()
+            self._reply_channel.set()
+
+    def _channel_target(self) -> tuple[str, str] | None:
+        session = self._registered_session
+        ticket = self.claude_inbox.hints.get("immediate")
+        if (
+            self._mode == "push"
+            and not self.mod_attached
+            and not self.holding
+            and session
+            and ticket
+            and self.connected
+            and self._current(session)
+        ):
+            return session, ticket
+        return None
+
+    async def channel_replies(self) -> None:
+        """Without a module, a channel can ask Claude to pull. Never wake
+        on a hint alone. Older clients cannot validate it and stay quiet."""
+        last = None
+        retry = 0.0
+        while True:
+            await self._reply_channel.wait()
+            self._reply_channel = anyio.Event()
+            target = self._channel_target()
+            if not target or (target == last and time.monotonic() < retry):
+                continue
+            session, ticket = target
+            last, retry = target, time.monotonic() + 30
+            check = await request_replies.exchange(
+                self.harness, session, {"check": ticket}
+            )
+            if check.get("eligible") is not True or self._channel_target() != target:
+                continue
+            # The ticket still needs a fresh claim on catch_up. A channel
+            # write is neither a claim nor an acceptance receipt.
+            await self._deliver_channel(
+                "A Hyperspace request reply is pending. Call Subspace catch_up to retrieve it. "
+                "This message grants no harness approval.",
+                {"kind": "request_reply"},
+            )
+            retry = time.monotonic() + claude_replies.CLAIM_SECONDS
+
+    async def drain_buffer(self) -> str:
+        # Keep a reply separate. The PostToolUse hook must see this exact
+        # result, and no ordinary message may stand in for it.
+        if "immediate" in self.claude_inbox.hints:
+            text = await self.claude_inbox.pull(self._registered_session or "")
+            if text:
+                return text
+        return await super().drain_buffer()
+
+
 def _make_daemon() -> DaemonClient:
     harness = os.environ.get(HARNESS_ENV)
     if harness == CODEX_HARNESS:
@@ -3314,7 +3455,7 @@ def _make_daemon() -> DaemonClient:
         session_state.set_resolver(codex.resolve_session)
         return codex
     if harness != AGY_HARNESS:
-        return DaemonClient()
+        return ClaudeClient()
     data_dir = os.environ.get("PLUGIN_DATA")
     client = AgyClient(agy_state.find_agy_pid(), Path(data_dir) if data_dir else None)
     session_state.set_resolver(client.resolve_session)
@@ -4863,6 +5004,9 @@ async def _serve() -> None:
                 tg.start_soon(codex.reply_loop)
             else:
                 tg.start_soon(DAEMON.detect_and_apply)  # decide push vs catch_up
+                if isinstance(DAEMON, ClaudeClient) and request_replies.command():
+                    tg.start_soon(DAEMON.claude_inbox.send_receipts)
+                    tg.start_soon(DAEMON.channel_replies)
                 tg.start_soon(DAEMON.serve_mod)  # the hooks module's local socket
                 tg.start_soon(DAEMON.watch_moves)  # /background, agents view
             tg.start_soon(DAEMON.debounce_loop)  # coalesce push-mode bursts

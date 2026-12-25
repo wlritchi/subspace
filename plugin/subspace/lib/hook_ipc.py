@@ -21,7 +21,7 @@ CONNECT_ATTEMPT_SECONDS = 1.0
 
 
 async def connect(
-    path: Path, deadline: float
+    path: Path, deadline: float, *, limit: int = 1 << 16
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
     """Connect to the relay's socket. Try at least once, and try again until
     the monotonic `deadline`: the socket appears only when the relay starts."""
@@ -29,7 +29,7 @@ async def connect(
         timeout = max(deadline - time.monotonic(), CONNECT_ATTEMPT_SECONDS)
         try:
             return await asyncio.wait_for(
-                asyncio.open_unix_connection(str(path)), timeout=timeout
+                asyncio.open_unix_connection(str(path), limit=limit), timeout=timeout
             )
         # Before Python 3.11, wait_for raises asyncio.TimeoutError, which is
         # not the builtin TimeoutError.

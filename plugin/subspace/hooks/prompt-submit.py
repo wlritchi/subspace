@@ -11,7 +11,9 @@ prompt claims nothing. Only wakeable messages can trigger channel
 delivery after the hold ends.
 
 On other prompts, try once for messages below the wake threshold. This
-request never registers a session or waits for a server connection.
+request never registers a session or waits for a Subspace connection.
+A prompt id also lets the relay fetch a durable reply. Only a later Stop
+for that prompt can confirm it.
 
 Entirely best-effort: any failure is swallowed so a prompt is never refused
 because of us, and every wait is bounded.
@@ -32,7 +34,7 @@ import hook_ipc
 import session_state
 
 # The claim can wait for the relay to connect to the server and for whoami.
-# This blocks the first prompt after a resume, and no other prompt.
+# A durable reply can also need a lease check through the local CLI.
 CLAIM_WAIT_SECONDS = 10.0
 # The relay's socket appears when its MCP server starts, which can lag a slow
 # `uv run`. Later than this after the resume, the relay is not coming, so the
@@ -61,6 +63,8 @@ async def claim(
     connect_seconds: float = RELAY_START_SECONDS,
     *,
     quiet: bool = False,
+    prompt_id: str | None = None,
+    wake: bool = False,
 ) -> bool:
     """Claim the held messages of `session_id` from the relay.
 
@@ -68,9 +72,12 @@ async def claim(
     is told "done" and acks the messages. Returns True if messages were emitted.
     """
     start = time.monotonic()
-    deadline = start + (0.5 if quiet else CLAIM_WAIT_SECONDS)
+    deadline = start + (0.5 if quiet and not prompt_id else CLAIM_WAIT_SECONDS)
     connection = await hook_ipc.connect(
-        path, min(deadline, start + max(connect_seconds, 0.0))
+        path,
+        min(deadline, start + max(connect_seconds, 0.0)),
+        # A full request with escaped Unicode can exceed readline's 64 KiB.
+        limit=1024 * 1024,
     )
     if connection is None:
         return False
@@ -82,6 +89,7 @@ async def claim(
                 "type": "quiet" if quiet else "claim",
                 "session_id": session_id,
                 "source": "prompt",
+                **({"prompt_id": prompt_id, "wake": wake} if prompt_id else {}),
             },
         )
         remaining = deadline - time.monotonic()
@@ -92,9 +100,17 @@ async def claim(
         if not isinstance(reply, dict) or reply.get("type") != "claimed":
             return False
         content = reply.get("content")
-        if not isinstance(content, str) or not content:
+        event = reply.get("request_reply") if prompt_id else None
+        if not isinstance(content, str) or (not content and not event):
             return False
-        emit(json.dumps(build_output(content, quiet)))
+        output = build_output(content, quiet)
+        if isinstance(event, str):
+            context = output["hookSpecificOutput"]
+            previous = context["additionalContext"] if content else ""
+            context["additionalContext"] = event + (
+                "\n\n" + previous if previous else ""
+            )
+        emit(json.dumps(output))
         await hook_ipc.send(writer, {"type": "done"})
         return True
     # asyncio.TimeoutError: before Python 3.11, wait_for does not raise TimeoutError.
@@ -107,6 +123,28 @@ async def claim(
 def _emit(text: str) -> None:
     sys.stdout.write(text + "\n")
     sys.stdout.flush()
+
+
+def reply_prompt_id(payload: dict) -> str | None:
+    # A plugin prompt or a channel event must not drain quiet replies.
+    prompt = payload.get("prompt")
+    prompt_id = payload.get("prompt_id")
+    if (
+        payload.get("agent_id")
+        or not isinstance(prompt_id, str)
+        or not isinstance(prompt, str)
+        or prompt.lstrip().startswith(
+            (
+                "<channel ",
+                "<task-notification>",
+                "<agent-message ",
+                "<subspace ",
+                "The subspace plugin sent a message",
+            )
+        )
+    ):
+        return None
+    return prompt_id
 
 
 def main() -> None:
@@ -122,13 +160,24 @@ def main() -> None:
     claude_pid = session_state.resolve_claude_pid()
     if claude_pid is None:
         return
+    prompt_id = reply_prompt_id(payload)
+    prompt = payload.get("prompt")
+    wake = isinstance(prompt, str) and prompt.startswith("[hyperspace] ")
     mark = session_state.take_resume(claude_pid)
     if mark is None:
         if session_state.secure_state_dir() is not None:
             path = session_state.ipc_path(claude_pid)
             if path.is_socket():
                 asyncio.run(
-                    claim(path, session_id, _emit, connect_seconds=0, quiet=True)
+                    claim(
+                        path,
+                        session_id,
+                        _emit,
+                        connect_seconds=0,
+                        quiet=True,
+                        prompt_id=prompt_id,
+                        wake=wake,
+                    )
                 )
         return
     resumed_session, age = mark
@@ -140,6 +189,8 @@ def main() -> None:
             session_id,
             _emit,
             connect_seconds=RELAY_START_SECONDS - age,
+            prompt_id=prompt_id,
+            wake=wake,
         )
     )
 

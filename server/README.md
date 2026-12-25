@@ -269,8 +269,8 @@ key in the accounts file itself. See "Webhook wake-up" in
 
 ### Hyperspace request replies
 
-To deliver replies to Codex, use a Hyperspace server and client that support
-`request-delivery`. Give the webhook credential the Hyperspace scopes
+To deliver replies to Claude Code or Codex, use a Hyperspace server and client
+that support `request-delivery`. Give the webhook credential the scopes
 `wake` and `reply-notify`. Set `request_replies = true` on the account
 webhook with a key or key file and a URL ending in `/v1/wake/{harness}`.
 This maps one Subspace account to the account of the Hyperspace credential.
@@ -278,8 +278,9 @@ Do not share that credential between Subspace accounts. A handle webhook
 overrides the account webhook and disables this route for its holder.
 
 Set `SUBSPACE_HYPERSPACE_CLI` to the absolute path of the updated
-`hyperspace` executable in the environment of the Codex daemon. Configure
-the client on each host with that host's own read and append credential.
+`hyperspace` executable in the environment of Claude Code or the Codex
+daemon. Configure the client on each host with that host's own read and
+append credential.
 The root relay registers `request_replies: true` with its session id and
 harness. Start the session with the updated relay at least once before
 relying on offline wakes. Old servers and relays leave replies pending.
@@ -295,8 +296,24 @@ An immediate reply, including an acknowledgement, starts or steers a
 turn. For a stopped session the server uses the wake grace, cooldown and
 retry delays with a conditional POST to
 `/v1/sessions/{harness}/{sid}/requests/wake`. Its body has only the ticket.
-A queued reply waits for a UserPromptSubmit hook. Without a daemon socket,
-immediate replies wait for a hook too.
+A queued reply waits for a UserPromptSubmit hook. In Codex without a
+daemon socket, immediate replies wait for a hook too.
+
+In Claude Code the relay claims a reply only when a delivery path asks for
+it. It checks the session again after the claim. The hooks module uses
+`prompt.submit` even in a channel session and confirms only an unchanged,
+accepted prompt in the same session. If the module is missing and the
+channel is active, the optional `request-delivery-check` capability lets
+the relay verify the lease and send a content-free reminder to call
+`catch_up`. A failed or unsupported check leaves the channel quiet. Pulling
+still requires a fresh claim.
+
+The prompt hook can take one reply as context. Launcher wakes skip queued
+replies. The relay waits for the hook to finish writing and a Stop hook with
+the same session and prompt id. A pull requires a PostToolUse hook with the
+exact `catch_up` result. Without these confirmations the claim can expire
+and Hyperspace can offer the event again. A channel write by itself never
+confirms a reply.
 
 Only a successful turn submission or a later hook or model tool call
 that confirms hook context produces a harness receipt. Subspace ACKs,

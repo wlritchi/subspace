@@ -48,6 +48,29 @@ and a server on one machine need no setup. For a remote server, set the
 plugin's `server_url` and `token` options, or write the configuration files
 (see [Remote server](#remote-server)). The options win over the files.
 
+### Hyperspace request replies in Claude Code
+
+To receive saved answers, action completions and acknowledgements, configure
+[request delivery](server/README.md#hyperspace-request-replies). Set
+`SUBSPACE_HYPERSPACE_CLI` to the absolute path of the updated Hyperspace CLI
+in Claude Code's environment on every host. Start each session with the new
+relay once before relying on stopped-session wakes.
+
+The relay prefers the hooks module for immediate replies, even when ordinary
+updates use a channel. An acknowledgement alone can start a turn or enter one
+in progress. An explicitly queued reply waits for a user prompt.
+
+If the module is unavailable, the next prompt or `catch_up` can receive
+an immediate reply. A channel can ask the agent to call `catch_up` when
+Hyperspace supports the optional eligibility check. A pull can return a
+single reply. Call again to drain other notifications.
+
+Claude Code can save a large result and show a preview with a file reference.
+Delivery means that Claude Code accepted the reply. Check the request id,
+event id and revision in Hyperspace history before repeating work. The
+responder is unknown. No reply, acknowledgement or DM grants harness
+permission.
+
 ## Antigravity CLI (agy) plugin
 
 The same directory is also a plugin for the Antigravity CLI

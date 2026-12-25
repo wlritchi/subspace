@@ -1,7 +1,7 @@
 // The subspace hooks module. When the session is not a channel, the relay
 // (../mcp/subspace-relay.py) gives this module its items in batches, and the
-// module submits each batch as a prompt. In a channel session the relay sends
-// no batches, and the module only looks again from time to time.
+// module submits each batch as a prompt. Durable request replies need a submit result
+// even in a channel session. Ordinary channel events stay on the channel.
 // The design is docs/specs/2026-12-15-mod-transport.md in the subspace repo.
 import type { EngineInterface, Register } from "claude-code";
 
@@ -24,14 +24,15 @@ const RETRY_MAX_MS = 30_000;
 // ends a lease that is not renewed in 60 s.
 const RENEW_MS = 20_000;
 
-type Batch = { id: number; count: number; text: string };
-type Next = { mode: string | null; session_id: string | null; batch: Batch | null };
+type BatchId = number | string;
+type Batch = { id: BatchId; count: number; text: string };
+type Next = { replies?: boolean; mode: string | null; session_id: string | null; batch: Batch | null };
 
 type Relay = {
   next: (sessionId: string) => Promise<Next>;
-  renew: (batch: number) => Promise<unknown>;
-  ack: (batch: number) => Promise<unknown>;
-  release: (batch: number, detach: boolean) => Promise<unknown>;
+  renew: (batch: BatchId) => Promise<unknown>;
+  ack: (batch: BatchId) => Promise<unknown>;
+  release: (batch: BatchId, detach: boolean) => Promise<unknown>;
 };
 
 export const register: Register = (on) => {
@@ -81,8 +82,8 @@ async function run($: EngineInterface, isInteractive: boolean): Promise<void> {
       continue;
     }
     if (reply.batch) {
-      await deliver($, relay, reply.batch, isInteractive);
-    } else if (reply.mode === "push") {
+      await deliver($, relay, reply.batch, isInteractive, reply.session_id);
+    } else if (reply.mode === "push" && !reply.replies) {
       await $.clock.sleep(PUSH_RECHECK_MS);
     } else if ((await $.clock.now()) - asked < POLL_MIN_MS) {
       await $.clock.sleep(POLL_MIN_MS);
@@ -97,8 +98,13 @@ async function deliver(
   relay: Relay,
   batch: Batch,
   isInteractive: boolean,
+  sessionId: string | null,
 ): Promise<void> {
-  if (await isHost($, isInteractive)) {
+  // The session can change while /next waits, including during the claim.
+  const moved = async () =>
+    (await isHost($, isInteractive)) ||
+    (typeof batch.id === "string" && (!sessionId || sessionId !== (await $.session.id())));
+  if (await moved()) {
     await relay.release(batch.id, true).catch(() => undefined);
     return;
   }
@@ -108,7 +114,7 @@ async function deliver(
   const renew = $.clock.every(RENEW_MS, () => {
     void (async () => {
       if (released) return;
-      if (await isHost($, isInteractive)) {
+      if (await moved()) {
         released = true;
         await relay.release(batch.id, true);
       } else {
@@ -119,7 +125,9 @@ async function deliver(
   let entered: boolean;
   try {
     const result = await $.prompt.submit({ text: batch.text, wait: false });
-    entered = result.drop === undefined;
+    entered =
+      result.drop === undefined &&
+      (typeof batch.id !== "string" || (result.text === batch.text && !(await moved())));
   } catch {
     entered = false;
   } finally {
@@ -192,7 +200,7 @@ function connect($: EngineInterface, socketPath: string): Relay {
     call(path, { body: JSON.stringify(body), timeoutMs: CALL_TIMEOUT_MS });
   return {
     next: (sessionId) =>
-      call(`/next?wait=${POLL_WAIT_SECONDS}&session=${encodeURIComponent(sessionId)}`, {
+      call(`/next?wait=${POLL_WAIT_SECONDS}&session=${encodeURIComponent(sessionId)}&replies=1`, {
         timeoutMs: POLL_TIMEOUT_MS,
       }),
     renew: (batch) => post("/renew", { batch }),
