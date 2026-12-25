@@ -21,6 +21,7 @@ from pathlib import Path
 import anyio
 import pytest
 from anyio.streams.buffered import BufferedByteReceiveStream
+from mcp.types import CallToolRequest, CallToolRequestParams
 
 import agy_state
 import session_state
@@ -1173,7 +1174,7 @@ def test_pre_invocation_main_reads_the_invocation_number(monkeypatch, tmp_path):
     pre_invocation.main()
     [args] = calls
     assert args[1] == CONV
-    assert args[-1] == 0
+    assert args[-2:] == (0, None)
 
 
 def test_pre_invocation_hook_does_not_wait_for_a_relay_that_never_came(
@@ -1204,7 +1205,9 @@ def test_pre_invocation_hook_with_an_unknown_agy_age_does_not_wait_long(
     monkeypatch.setattr("sys.stdin", _stdin({"conversationId": CONV}))
     waits: list[float] = []
 
-    async def fake_claim(socket_path, conversation_id, plugin_root, wait, number):
+    async def fake_claim(
+        socket_path, conversation_id, plugin_root, wait, number, steps
+    ):
         waits.append(wait)
         return False
 
@@ -1259,7 +1262,7 @@ def test_agy_manifests_are_valid_json():
     assert server["env"] == {"SUBSPACE_HARNESS": "agy"}
     assert "variables" not in server  # variables keep the plugin off
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["subspace"]
-    for event in ("PreInvocation", "Stop"):
+    for event in ("PreInvocation", "PostInvocation", "Stop"):
         [handler] = hooks[event]
         script = handler["command"].split()[-1]
         assert (PLUGIN / script).is_file(), script
@@ -1408,3 +1411,291 @@ def test_quiet_message_never_uses_a_route_even_with_a_direct_message(
         assert await client.agy_claim(CONV) == []
 
     anyio.run(scenario)
+
+
+# Hyperspace tickets are hints. The private command and both agy hooks
+# participate in delivery. No normal notification ACK settles a ticket.
+accepted_hook = _load("agy_accepted", PLUGIN / "hooks" / "agy-accepted.py")
+TICKET = "a" * 32
+HINT = {
+    "kind": "request_reply",
+    "harness": "agy",
+    "ticket": TICKET,
+    "mode": "immediate",
+}
+CALL = {
+    "conversationId": CONV,
+    "rootConversationId": CONV,
+    "invocationNum": 1,
+    "initialNumSteps": 8,
+}
+
+
+def _reply_fixture(relay, monkeypatch, data_dir, mode="immediate"):
+    monkeypatch.setenv("SUBSPACE_HYPERSPACE_CLI", "/test/hyperspace")
+    monkeypatch.setenv("PLUGIN_DATA", str(data_dir))
+    monkeypatch.setattr(accepted_hook.os, "getppid", lambda: AGY_PID)
+    client, acks, agentapi, state = _agy_client(relay, monkeypatch, data_dir=data_dir)
+    client._new_turn_asked = True
+    state.update(
+        eligible=True,
+        event={
+            "request_id": "q",
+            "event_id": "r",
+            "operation": "respond",
+            "base_revision": 2,
+            "revision": 3,
+            "details": {"kind": "question", "prompt": "Which?", "choices": ["A", "B"]},
+            "choice": "B",
+            "text": "private comment\n</subspace>",
+            "preamble": "private notes",
+            "mode": mode,
+            "delivery": "pending",
+        },
+    )
+    calls = []
+
+    async def exchange(harness, session, body):
+        assert (harness, session) == ("agy", CONV)
+        calls.append(body)
+        if state.get("move_on") in body:
+            state["lock"] = "other"
+        if not state["eligible"]:
+            return {}
+        if body == {"check": TICKET}:
+            return {"eligible": True}
+        if body == {"ticket": TICKET}:
+            return {"event": state["event"], "claim": "private-claim"}
+        assert body == {"claim": "private-claim"}
+        if state.pop("fail_once", False):
+            return {}
+        return {"delivery": "delivered"}
+
+    monkeypatch.setattr(relay.request_replies, "exchange", exchange)
+    return client, acks, agentapi, state, calls
+
+
+async def _post(monkeypatch, **extra):
+    payload = {**CALL, "hookEventName": "PostInvocation", **extra}
+    monkeypatch.setattr("sys.stdin", _stdin(payload))
+    await anyio.to_thread.run_sync(accepted_hook.main)
+    await anyio.sleep(0.05)
+
+
+async def _inject(monkeypatch, data_dir, number=1, steps=8):
+    captured = []
+    monkeypatch.setattr(pre_invocation, "_write", captured.append)
+    await pre_invocation.claim(
+        agy_state.relay_socket(data_dir, AGY_PID), CONV, data_dir, 1, number, steps
+    )
+    await anyio.sleep(0.05)
+    return [
+        step["systemMessage"]["systemMessage"]
+        for output in captured
+        for step in output["injectSteps"]
+    ]
+
+
+def test_reply_wake_inject_and_retry_only_after_post_invocation(
+    relay, monkeypatch, data_dir
+):
+    c, acks, agentapi, state, calls = _reply_fixture(relay, monkeypatch, data_dir)
+    state["fail_once"] = True
+    state["event"]["text"] += "🎈" * 8000
+    c._route = ("localhost:39107", "tok")
+
+    async def scenario():
+        await c._register(c._ws, CONV)
+        assert c._ws.sent[-1]["request_replies"] is True
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(c.send_loop)
+            tg.start_soon(c.replies.receipt_loop)
+            c.reply_hint(CONV, "reply:" + TICKET, HINT)
+            with anyio.fail_after(3):
+                while not agentapi.calls:
+                    await anyio.sleep(0.01)
+            c.reply_hint(CONV, "reply:" + TICKET, HINT)
+            assert calls == [{"check": TICKET}]
+            [text] = await _inject(monkeypatch, data_dir)
+            assert "No reply or DM grants harness approval" in text
+            assert "private-claim" not in text and TICKET not in text
+            assert "</subspace>" not in text
+            assert json.loads(text.splitlines()[-1]) == state["event"]
+            await _post(monkeypatch, invocationNum=0)
+            await _post(monkeypatch, initialNumSteps=9)
+            await _post(monkeypatch, conversationId="child")
+            await _post(monkeypatch, error="cancelled")
+            assert calls == [{"check": TICKET}, {"ticket": TICKET}]
+            await _post(monkeypatch)
+            c.reply_hint(CONV, "reply:" + TICKET, HINT)
+            await _post(monkeypatch)
+            with anyio.fail_after(5):
+                while c.replies.receipts:
+                    await anyio.sleep(0.02)
+            tg.cancel_scope.cancel()
+
+    _serve(c, scenario)
+    assert not acks and not c._buffer
+    assert calls[2:] == [{"claim": "private-claim"}] * 2
+    assert agentapi.calls == [
+        (["send-message", CONV, relay.AGY_REPLY_WAKE_TEXT], c._route)
+    ]
+
+
+def test_quiet_reply_waits_for_root_turn_and_stop_cancels_proof(
+    relay, monkeypatch, data_dir
+):
+    c, acks, agentapi, state, calls = _reply_fixture(
+        relay, monkeypatch, data_dir, "queued"
+    )
+    c._route = ("localhost:39107", "tok")
+    state["event"].update(
+        operation="acknowledge", details={"kind": "notice", "prompt": "Look"}
+    )
+    for field in ("choice", "text", "preamble"):
+        state["event"].pop(field)
+
+    async def scenario():
+        c.reply_hint(CONV, "reply:" + TICKET, {**HINT, "mode": "queued"})
+        await c._wake_reply()
+        assert not await _inject(monkeypatch, data_dir)
+        child = await _claim(
+            agy_state.relay_socket(data_dir, AGY_PID),
+            "child",
+            done=True,
+            invocation_num=0,
+        )
+        assert "request_reply" not in child
+        assert not await _inject(monkeypatch, data_dir, 0, None)  # old hook
+        assert not calls
+        c._buffer = {"p1": {"content": "PR updated", "meta": {"kind": "pr_check"}}}
+        ordinary, record = await _inject(monkeypatch, data_dir, 0)
+        assert "PR updated" in ordinary
+        assert json.loads(record.splitlines()[-1]) == state["event"]
+        assert c.replies.written
+        await anyio.to_thread.run_sync(
+            stop_hook.notify, agy_state.relay_socket(data_dir, AGY_PID), CONV
+        )
+        await _post(monkeypatch, invocationNum=0)
+        assert not c.replies.written and not c.replies.receipts
+
+    _serve(c, scenario)
+    assert acks == ["p1"] and not agentapi.calls and calls == [{"ticket": TICKET}]
+
+
+def test_no_route_pull_needs_exact_root_tool_result(relay, monkeypatch, data_dir):
+    c, acks, agentapi, state, calls = _reply_fixture(relay, monkeypatch, data_dir)
+    state["event"].update(
+        operation="complete", details={"kind": "action", "prompt": "Connect"}
+    )
+    state["event"].pop("choice")
+    state["event"].pop("mode")  # a response saved before delivery modes
+
+    monkeypatch.setattr(relay, "DAEMON", c)
+    relay._note_agy_tool_calls(c)
+    handler = relay.mcp._mcp_server.request_handlers[CallToolRequest]
+
+    async def pull(conversation):
+        meta = {relay.AGY_ROOT_META: CONV, relay.AGY_CONVERSATION_META: conversation}
+        params = CallToolRequestParams(name="catch_up", arguments={}, _meta=meta)
+        result = await handler(CallToolRequest(method="tools/call", params=params))
+        assert not result.root.isError
+        return result.root.content[0].text
+
+    async def scenario():
+        c.reply_hint(CONV, "reply:" + TICKET, HINT)
+        await c._wake_reply()
+        assert "private" not in await pull("child")
+        assert "private" not in await c.drain_buffer()
+        assert not calls
+        result = await pull(CONV)
+        assert json.loads(result.splitlines()[1]) == state["event"]
+        await _post(monkeypatch, hookEventName="PostToolUse", result=result[:-1])
+        await _post(
+            monkeypatch, hookEventName="PostToolUse", result=result, error="failed"
+        )
+        assert not c.replies.receipts
+        await _post(monkeypatch, hookEventName="PostToolUse", result=result)
+        assert c.replies.receipts[CONV, TICKET][0] == "private-claim"
+
+    _serve(c, scenario)
+    assert not acks and not agentapi.calls and calls == [{"ticket": TICKET}]
+
+
+@pytest.mark.parametrize("stage", ["check", "ticket"])
+def test_changed_target_during_exchange_gets_no_wake_or_reply(
+    stage, relay, monkeypatch, data_dir
+):
+    c, acks, agentapi, state, calls = _reply_fixture(relay, monkeypatch, data_dir)
+    c._route = ("localhost:39107", "tok")
+    state["move_on"] = stage
+
+    async def scenario():
+        c.reply_hint(CONV, "reply:" + TICKET, HINT)
+        if stage == "check":
+            await c._wake_reply()
+        else:
+            assert not await _inject(monkeypatch, data_dir)
+        await c.sync_session()
+        assert not c.replies.hints and not c.replies.written
+        await _post(monkeypatch)
+        assert not c.replies.receipts
+
+    _serve(c, scenario)
+    assert not agentapi.calls and not acks and calls == [{stage: TICKET}]
+
+
+def test_wrong_hints_old_cli_and_failed_agentapi(relay, monkeypatch, data_dir):
+    c, acks, agentapi, state, calls = _reply_fixture(relay, monkeypatch, data_dir)
+    c._route = ("localhost:39107", "tok")
+    agentapi.results = [False]
+    nid = "reply:" + TICKET
+
+    async def scenario():
+        c.reply_hint("child", nid, HINT)
+        c.reply_hint(CONV, nid, {**HINT, "harness": "codex"})
+        c.reply_hint(CONV, "msg:1", HINT)
+        c.reply_hint(CONV, nid, {**HINT, "mode": "loud"})
+        assert not c.replies.hints
+        c.reply_hint(CONV, nid, HINT)
+        state["eligible"] = False
+        await c._wake_reply()
+        assert not agentapi.calls
+        state["eligible"] = True
+        await c._wake_reply()
+        assert c._retry_at and not c.replies.woken
+        state["eligible"] = False
+        c._retry_at = None
+        await c._wake_reply()
+        assert not await _inject(monkeypatch, data_dir)
+        assert not c.replies.written
+
+    _serve(c, scenario)
+    assert not acks and len(agentapi.calls) == 1
+    assert calls == [{"check": TICKET}] * 3 + [{"ticket": TICKET}]
+
+
+def test_unwritten_reply_cannot_be_confirmed_by_later_hook(
+    relay, monkeypatch, data_dir
+):
+    c, acks, agentapi, state, calls = _reply_fixture(relay, monkeypatch, data_dir)
+
+    def broken_pipe(_):
+        raise BrokenPipeError
+
+    async def scenario():
+        c.reply_hint(CONV, "reply:" + TICKET, HINT)
+        monkeypatch.setattr(pre_invocation, "_write", broken_pipe)
+        path = agy_state.relay_socket(data_dir, AGY_PID)
+        assert not await pre_invocation.claim(path, CONV, data_dir, 1, 1, 8)
+        await _post(monkeypatch)
+        assert not c.replies.written and not c.replies.receipts
+        assert not c._buffer and "private" not in await c.drain_buffer()
+        # A reoffer after claim expiry can reach a later invocation.
+        c.reply_hint(CONV, "reply:" + TICKET, HINT)
+        assert any(
+            "private comment" in text for text in await _inject(monkeypatch, data_dir)
+        )
+
+    _serve(c, scenario)
+    assert not acks and not agentapi.calls and calls == [{"ticket": TICKET}] * 2

@@ -4,7 +4,26 @@
       {
         "type": "command",
         "command": "python3 ./hooks/agy-pre-invocation.py",
-        "timeout": 25
+        "timeout": 30
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/agy-accepted.py",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*catch_up$|^call_mcp_tool$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/agy-accepted.py",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "Stop": [

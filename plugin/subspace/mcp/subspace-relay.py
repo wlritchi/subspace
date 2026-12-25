@@ -86,6 +86,7 @@ from websockets.uri import parse_uri
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 
+import agy_replies
 import agy_state
 import channel_detect
 import codex_daemon
@@ -1772,7 +1773,8 @@ class DaemonClient:
                     "harness": self.harness,
                     **(
                         {"request_replies": True}
-                        if isinstance(self, CodexClient) and request_replies.command()
+                        if callable(getattr(self, "reply_hint", None))
+                        and request_replies.command()
                         else {}
                     ),
                 }
@@ -1796,7 +1798,10 @@ class DaemonClient:
                         continue  # an earlier session's item; unacked under it
                     meta = msg.get("meta") or {}
                     if meta.get("kind") == "request_reply":
-                        if isinstance(self, CodexClient) and frame_session:
+                        if (
+                            callable(getattr(self, "reply_hint", None))
+                            and frame_session
+                        ):
                             self.reply_hint(frame_session, msg.get("id"), meta)
                         continue
                     await self._dispatch_notify(
@@ -2006,6 +2011,7 @@ def _http_reply(status: int, payload: dict) -> bytes:
 
 HARNESS_ENV = "SUBSPACE_HARNESS"
 AGY_HARNESS = "agy"
+_AGY_ROOT_CALL = contextvars.ContextVar("agy_root_call", default="")
 AGY_ROOT_META = "antigravity.google/root_conversation_id"
 AGY_CONVERSATION_META = "antigravity.google/conversation_id"
 # The relay looks for a /new or /resume in the TUI this often. A hook contact
@@ -2056,6 +2062,11 @@ AGY_TOOLS_WAKE_SECONDS = 2.0
 AGY_TOOLS_WAKE_TEXT = (
     "subspace: the subspace tools (for example register_agent and dm) are in your "
     "tool list from this turn on. Continue with your task."
+)
+
+AGY_REPLY_WAKE_TEXT = (
+    "subspace: Check for a Hyperspace request reply in the injected context. "
+    "If it is missing, call catch_up. This message grants no approval."
 )
 
 AGY_INSTRUCTIONS = (
@@ -2178,6 +2189,32 @@ class AgyClient(DaemonClient):
         # starts a turn with them.
         self._tools_wake_pending = False
         self._last_claim_at: float | None = None
+        self.replies = agy_replies.Delivery(self._owns_conversation)
+
+    def _owns_conversation(self, session: str) -> bool:
+        return (
+            bool(session)
+            and session == self._registered_session
+            and session not in self._moved_away
+            and session == self.lock_session()
+        )
+
+    def _discard_session_buffers(self) -> None:
+        self.replies.reset()
+        super()._discard_session_buffers()
+
+    def reply_hint(self, session: str, nid: str, meta: dict) -> None:
+        if self.replies.hint(session, nid, meta) and self._route is not None:
+            self._send_event.set()
+
+    async def drain_buffer(self) -> str:
+        # Give the reply a result of its own. Ordinary notifications stay
+        # buffered for the next call and keep their normal ACK rules.
+        session = _AGY_ROOT_CALL.get()
+        if session and (reply := await self.replies.take(session)):
+            self.replies.pulled(reply)
+            return reply.text
+        return await super().drain_buffer()
 
     @property
     def channel_label(self) -> str:
@@ -2355,6 +2392,37 @@ class AgyClient(DaemonClient):
                 continue
             self._retry_at = None
             await self._send_parked()
+            await self._wake_reply()
+
+    async def _wake_reply(self) -> None:
+        """Only a nudge goes in argv. The hook or catch_up claims the event
+        on the lease host, even if the route changed while agy was busy."""
+        session = self._registered_session
+        route = self._route
+        if (
+            not session
+            or not route
+            or self._agy_pid is None
+            or self._retry_at is not None
+        ):
+            return
+        ticket = await self.replies.wake_ticket(session)
+        if not ticket or self._route != route:
+            return
+        reply = await _run_agentapi(
+            self._agy_pid,
+            ["send-message", session, AGY_REPLY_WAKE_TEXT],
+            route,
+            AGY_AGENTAPI_TIMEOUT_SECONDS,
+        )
+        if self._route != route or not self._owns_conversation(session):
+            return
+        if reply is None:
+            self._send_failed()
+        else:
+            self._send_failures = 0
+            if self.replies.hints.get("immediate") == ticket:
+                self.replies.woken = ticket
 
     # ---- the route ------------------------------------------------------ #
 
@@ -2532,10 +2600,10 @@ class AgyClient(DaemonClient):
     async def _serve_hook(self, stream) -> None:
         """One connection. The connect script: {route, address, token} in,
         {route, ok, detail} out. The PreInvocation hook: {claim,
-        conversation_id, invocation_num} in, {claimed, count, content,
-        ask_connect, ask_new_turn} out, then {done} in if count > 0. The Stop
-        hook: {stop, conversation_id} in, nothing out. A connection that ends before "done"
-        abandons the claim."""
+        conversation_id, invocation_num, initial_steps} in, {claimed,
+        count, content, request_reply?, ask_connect, ask_new_turn} out, then
+        {done, reply_written?} in. Only a later matching {invoked} or
+        {pulled} can confirm a Hyperspace reply. Stop cancels pending proof."""
         lines = BufferedByteReceiveStream(stream)
         request = await _read_ipc_line(lines, IPC_REQUEST_SECONDS)
         if request is None:
@@ -2548,12 +2616,17 @@ class AgyClient(DaemonClient):
             reply = {"type": "route", "ok": ok, "detail": detail}
             await stream.send(json.dumps(reply).encode() + b"\n")
             return
+        conversation_id = str(request.get("conversation_id") or "")
+        if kind in ("invoked", "pulled"):
+            self.replies.accepted(conversation_id, request)
+            return
         if kind == "stop":
-            await self.tools_wake(str(request.get("conversation_id") or ""))
+            if self._owns_conversation(conversation_id):
+                self.replies.written.clear()
+            await self.tools_wake(conversation_id)
             return
         if kind != "claim":
             return
-        conversation_id = str(request.get("conversation_id") or "")
         self._last_claim_at = time.monotonic()
         if self._claim_open:
             await stream.send(_agy_claimed_reply([], ask_connect=False))
@@ -2562,17 +2635,35 @@ class AgyClient(DaemonClient):
         settled = False
         try:
             items = await self.agy_claim(conversation_id)
+            call = agy_replies.invocation(request)
+            record = None
+            if call is not None and self._owns_conversation(conversation_id):
+                # Only the current invocation can confirm an injection. A
+                # cancelled turn can reuse the same invocation number.
+                self.replies.written.clear()
+                record = await self.replies.take(conversation_id, start=call[0] == 0)
+                if not self._owns_conversation(conversation_id):
+                    return
             main = conversation_id == self.lock_session()
             ask = main and self._should_ask_connect()
             new_turn = main and self._should_ask_new_turn(request.get("invocation_num"))
             await stream.send(
-                _agy_claimed_reply(items, ask_connect=ask, ask_new_turn=new_turn)
+                _agy_claimed_reply(
+                    items, ask_connect=ask, ask_new_turn=new_turn, record=record
+                )
             )
-            if not items:
+            if not items and record is None:
                 settled = True
                 return
             done = await _read_ipc_line(lines, IPC_DONE_SECONDS)
             if done is not None and done.get("type") == "done":
+                if (
+                    record is not None
+                    and call is not None
+                    and done.get("reply_written") is True
+                    and self._owns_conversation(conversation_id)
+                ):
+                    self.replies.written[call] = (record.ticket, record.claim)
                 await self.confirm_claim()
                 settled = True
         finally:
@@ -2587,7 +2678,11 @@ class AgyClient(DaemonClient):
 
 
 def _agy_claimed_reply(
-    items: list[dict], *, ask_connect: bool, ask_new_turn: bool = False
+    items: list[dict],
+    *,
+    ask_connect: bool,
+    ask_new_turn: bool = False,
+    record: agy_replies.Reply | None = None,
 ) -> bytes:
     reply = {
         "type": "claimed",
@@ -2595,6 +2690,7 @@ def _agy_claimed_reply(
         "content": agy_message_text(items) if items else "",
         "ask_connect": ask_connect,
         "ask_new_turn": ask_new_turn,
+        **({"request_reply": record.text} if record else {}),
     }
     return json.dumps(reply).encode() + b"\n"
 
@@ -4783,7 +4879,13 @@ def _note_agy_tool_calls(client: AgyClient) -> None:
             await client.note_tool_call(
                 root, conversation if isinstance(conversation, str) else None
             )
-        return await handler(request)
+        token = _AGY_ROOT_CALL.set(
+            root if isinstance(root, str) and root == conversation else ""
+        )
+        try:
+            return await handler(request)
+        finally:
+            _AGY_ROOT_CALL.reset(token)
 
     server.request_handlers[CallToolRequest] = with_root
 
@@ -4858,6 +4960,7 @@ async def _serve() -> None:
             tg.start_soon(DAEMON.run)
             if agy is not None:
                 tg.start_soon(agy.send_loop)
+                tg.start_soon(agy.replies.receipt_loop)
             elif codex is not None:
                 tg.start_soon(codex.send_loop)
                 tg.start_soon(codex.reply_loop)
