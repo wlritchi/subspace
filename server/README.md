@@ -267,6 +267,44 @@ key in the accounts file itself. See "Webhook wake-up" in
 `docs/specs/2026-10-10-remote-agent-mcp.md` and
 `docs/specs/2026-10-28-launcher-wake.md`.
 
+### Hyperspace request replies
+
+To deliver replies to Codex, use a Hyperspace server and client that support
+`request-delivery`. Give the webhook credential the Hyperspace scopes
+`wake` and `reply-notify`. Set `request_replies = true` on the account
+webhook with a key or key file and a URL ending in `/v1/wake/{harness}`.
+This maps one Subspace account to the account of the Hyperspace credential.
+Do not share that credential between Subspace accounts. A handle webhook
+overrides the account webhook and disables this route for its holder.
+
+Set `SUBSPACE_HYPERSPACE_CLI` to the absolute path of the updated
+`hyperspace` executable in the environment of the Codex daemon. Configure
+the client on each host with that host's own read and append credential.
+The root relay registers `request_replies: true` with its session id and
+harness. Start the session with the updated relay at least once before
+relying on offline wakes. Old servers and relays leave replies pending.
+
+The server polls `/v1/reply-notifications` every three seconds. A
+`request_reply` notification has empty content. Its metadata contains a
+ticket, mode and harness. The relay uses that ticket to claim the saved
+reply from Hyperspace on the lease host. Unknown sessions, mismatched
+harnesses and moves to a different id get no delivery. A retry checks the
+current route. The core never gets the answer.
+
+An immediate reply, including an acknowledgement, starts or steers a
+turn. For a stopped session the server uses the wake grace, cooldown and
+retry delays with a conditional POST to
+`/v1/sessions/{harness}/{sid}/requests/wake`. Its body has only the ticket.
+A queued reply waits for a UserPromptSubmit hook. Without a daemon socket,
+immediate replies wait for a hook too.
+
+Only a successful turn submission or a later hook or model tool call
+that confirms hook context produces a harness receipt. Subspace ACKs,
+DMs and wake verdicts do not count. A reply does not prove who wrote it,
+grant harness approval or show that an agent acted. A crash just after
+submission can repeat an event. Check the event id and request history
+before repeating work.
+
 Each new GitHub or Forgejo PR event can wake a subscriber, with or without a
 handle. The webhook lists the notification id as `{"kind": "pr", "id": …}`.
 The message grace time, cooldown and retries apply. The relay still receives
