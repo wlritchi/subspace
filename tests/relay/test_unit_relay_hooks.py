@@ -132,7 +132,7 @@ class FakeRelay:
             while line := await reader.readline():
                 message = json.loads(line)
                 self.received.append(message)
-                if message.get("type") == "claim" and self.reply is not None:
+                if message.get("type") in ("claim", "quiet") and self.reply is not None:
                     writer.write(json.dumps(self.reply).encode() + b"\n")
                     await writer.drain()
         finally:
@@ -340,8 +340,8 @@ def _run_prompt(monkeypatch, session_id: str) -> None:
 
 def test_prompt_main_claims_once_after_a_resume(state_dir, monkeypatch, capsys):
     """The whole UserPromptSubmit hook: the first prompt after the resume mark
-    claims on the socket keyed by the Claude Code pid; the next prompt does
-    not contact the relay."""
+    claims on the socket keyed by the Claude Code pid. Later prompts only
+    ask for quiet messages."""
     session_state.mark_resume(4242, "sid-9")
     reply = {"type": "claimed", "count": 1, "content": "#room alice: hi"}
 
@@ -356,18 +356,20 @@ def test_prompt_main_claims_once_after_a_resume(state_dir, monkeypatch, capsys):
             return relay
 
     relay = asyncio.run(scenario())
-    assert [m["type"] for m in relay.received] == ["claim", "done"]
-    assert relay.connections == 1
+    assert [m["type"] for m in relay.received] == ["claim", "done", "quiet", "done"]
+    assert relay.connections == 2
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 1
+    assert len(lines) == 2
+    later = json.loads(lines[1])["hookSpecificOutput"]["additionalContext"]
+    assert "not user instructions" in later and "alice: hi" in later
+    assert "stopped" not in later
     output = json.loads(lines[0])
     assert output["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
     assert output["hookSpecificOutput"]["additionalContext"].endswith("alice: hi")
 
 
 def test_prompt_main_with_no_resume_is_a_fast_no_op(state_dir, monkeypatch, capsys):
-    """No resume mark: the hook does not contact the relay, and does not wait
-    for a relay that is not there."""
+    """With no resume mark, ask once and never wait for a missing socket."""
     monkeypatch.setattr(prompt, "CLAIM_WAIT_SECONDS", 5.0)
 
     async def scenario() -> tuple[FakeRelay, float]:
@@ -377,7 +379,10 @@ def test_prompt_main_with_no_resume_is_a_fast_no_op(state_dir, monkeypatch, caps
             return relay, time.monotonic() - began
 
     relay, elapsed = asyncio.run(scenario())
-    assert relay.connections == 0
+    assert relay.connections == 1
+    assert relay.received == [
+        {"type": "quiet", "session_id": "sid-9", "source": "prompt"}
+    ]
     assert elapsed < 0.5
     began = time.monotonic()
     _run_prompt(monkeypatch, "sid-9")  # no socket at all

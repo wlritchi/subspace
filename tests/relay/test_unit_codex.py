@@ -543,14 +543,14 @@ def test_claim_acks_at_the_next_hook_call(relay, monkeypatch):
         first = await client.hook_claim(ROOT, ROOT, "UserPromptSubmit")
         text = json.loads(first)["hookSpecificOutput"]["additionalContext"]
         assert "check failed" in text and "for you" in text
-        assert "quiet" not in text  # below the threshold: stays held
+        assert "quiet" in text
         assert acked == []  # not acked until a later call shows the model ran
         second = await client.hook_claim(ROOT, ROOT, "PostToolUse")
         assert second == ""
 
     anyio.run(scenario)
-    assert sorted(acked) == ["m2", "p1"]
-    assert [item["id"] for item in client._held] == ["m1"]
+    assert sorted(acked) == ["m1", "m2", "p1"]
+    assert not client._held
 
 
 def test_claim_with_no_next_call_keeps_the_items(relay, monkeypatch):

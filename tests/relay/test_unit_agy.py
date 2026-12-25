@@ -723,14 +723,15 @@ def test_claim_then_done_acks(relay, monkeypatch, data_dir):
     async def scenario():
         reply = await _claim(path, CONV, done=True)
         assert reply["type"] == "claimed"
-        assert reply["count"] == 2
+        assert reply["count"] == 3
+        assert "fyi thing" in reply["content"]
         assert "check failed" in reply["content"]
         assert "@you direct" in reply["content"]
         assert reply["ask_connect"] is True  # no route yet
 
     _serve(client, scenario)
-    assert sorted(acked) == ["m2", "p1"]
-    assert [item["id"] for item in client._held] == ["m1"]  # under the threshold
+    assert sorted(acked) == ["m1", "m2", "p1"]
+    assert not client._held
     assert client._buffer == {}
     assert client._resumed == []
     assert not path.exists()  # removed on shutdown
@@ -1384,3 +1385,26 @@ def test_only_one_claim_waits_while_the_server_is_down(relay, monkeypatch, data_
 
     _serve(client, scenario)
     assert waits == [relay.AGY_FIRST_CLAIM_SECONDS]
+
+
+def test_quiet_message_never_uses_a_route_even_with_a_direct_message(
+    relay, monkeypatch
+):
+    client, acked, api, state = _agy_client(relay, monkeypatch)
+    client._route = ("localhost:39107", "test")
+    monkeypatch.setattr(relay, "AGY_SEND_MAX_CHARS", 3)
+
+    async def scenario():
+        quiet = _message("a", "quiet", "ambient")
+        await client._dispatch_notify(*quiet.values())
+        await client._dispatch_notify(*_message("d", "direct", "direct").values())
+        assert acked == ["d"] and client._held == [quiet]
+        assert len(api.calls) == 1
+        assert await client.agy_claim("another") == []
+        assert await client.agy_claim(CONV) == [quiet]
+        await client.abandon_claim()
+        assert len(api.calls) == 1 and client._held == [quiet]
+        state["lock"] = None
+        assert await client.agy_claim(CONV) == []
+
+    anyio.run(scenario)

@@ -1082,7 +1082,7 @@ def test_hold_ends_on_its_own(relay, monkeypatch):
     assert [content for content, _ in delivered] == ["first"]
 
 
-def test_claim_takes_surfacing_messages_and_acks_on_confirm(relay, monkeypatch):
+def test_claim_includes_quiet_messages_and_acks_on_confirm(relay, monkeypatch):
     client, delivered, acked = _holding_client(relay, monkeypatch)
     # A surfacing message waits in the debounce buffer, a quiet one in the held
     # buffer, and a PR event (no level) in the debounce buffer.
@@ -1095,16 +1095,16 @@ def test_claim_takes_surfacing_messages_and_acks_on_confirm(relay, monkeypatch):
 
     async def scenario():
         items = await client.claim("sid")
-        assert [item["id"] for item in items] == ["m1", "n1"]
+        assert [item["id"] for item in items] == ["m1", "n1", "m2"]
         assert client._ws.sent == [{"type": wsproto.WHOAMI}]  # same id: no register
         assert [item["id"] for item in client._pending_debounce] == ["p1"]
-        assert [item["id"] for item in client._held] == ["m2"]
+        assert not client._held
         assert client.holding
         await client.confirm_claim()
         await client._flush_debounce()
 
     anyio.run(scenario)
-    assert acked == ["m1", "n1", "p1"]
+    assert acked == ["m1", "n1", "m2", "p1"]
     assert [content for content, _ in delivered] == ["pr event"]  # messages not pushed
 
 
@@ -1245,7 +1245,7 @@ async def _hook_exchange(path: Path, request: dict, *, done: bool) -> dict:
     "done" (or close without it)."""
     async with await anyio.connect_unix(str(path)) as stream:
         await stream.send(json.dumps(request).encode() + b"\n")
-        if request["type"] != "claim":
+        if request["type"] not in ("claim", "quiet"):
             return {}
         lines = BufferedByteReceiveStream(stream)
         reply = json.loads(await lines.receive_until(b"\n", 65536))
@@ -1282,16 +1282,16 @@ def test_ipc_claim_then_done_acks(relay, monkeypatch, ipc_socket):
             )
             assert reply == {
                 "type": "claimed",
-                "count": 2,
-                "content": "@here all hands\n\n@you direct",
+                "count": 3,
+                "content": "@here all hands\n\n@you direct\n\nfyi thing",
             }
             tg.cancel_scope.cancel()
 
     anyio.run(scenario)
-    assert acked == ["m1", "m2"]
+    assert acked == ["m1", "m2", "m3"]
     assert not client.holding
     assert delivered == []
-    assert [item["id"] for item in client._held] == ["m3"]
+    assert not client._held
     assert not ipc_socket.exists()  # removed on shutdown
 
 
@@ -2126,3 +2126,65 @@ class TestListRendering:
         assert "  o/r#1" in out  # default: bare
         assert "external:o/r#2" in out  # named: alias-prefixed
         assert "pending=3" in out
+
+
+def test_ordinary_prompt_reserves_only_its_sessions_messages(
+    relay, monkeypatch, ipc_socket
+):
+    client, delivered, acked = _holding_client(relay, monkeypatch)
+    monkeypatch.setattr(relay, "_hook_expected", lambda: False)
+    client._release_hold()
+
+    async def scenario():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(client.serve_ipc)
+            await _wait_for(ipc_socket)
+            await client._dispatch_notify("m1", "quiet", _message_meta("ambient"))
+            wrong = await _hook_exchange(
+                ipc_socket, {"type": "quiet", "session_id": "other"}, done=False
+            )
+            assert not wrong["count"] and not acked and not client._ws.sent
+            request = {"type": "quiet", "session_id": "sid"}
+            first = await _hook_exchange(ipc_socket, request, done=False)
+            assert first["content"] == "quiet"
+            with anyio.fail_after(2):
+                while client._claim_open:
+                    await anyio.sleep(0.01)
+            assert not acked and not delivered
+            assert await _hook_exchange(ipc_socket, request, done=True) == first
+            assert "quiet" not in await client.drain_buffer()
+            tg.cancel_scope.cancel()
+
+    anyio.run(scenario)
+    assert acked == ["m1"] and not delivered and not client._ws.sent
+
+
+def test_hook_keeps_a_large_quiet_backlog_within_the_ipc_line(relay, monkeypatch):
+    client, _, _ = _holding_client(relay, monkeypatch)
+    client._held = [_message(str(i), "🍎" * 3000, "ambient") for i in range(3)]
+    items = anyio.run(client.claim, "sid")
+    assert [i["id"] for i in items] == ["0"]
+    assert len(relay._claimed_reply(items)) <= relay.IPC_LINE_MAX_BYTES
+    assert [i["id"] for i in client._held] == ["1", "2"]
+
+
+def test_move_during_ack_does_not_confirm_other_sessions_items(relay, monkeypatch):
+    client, _, acked = _holding_client(relay, monkeypatch)
+
+    async def move(nid):
+        acked.append(nid)
+        client._note_moved_away({"session": "elsewhere"})
+        return True
+
+    client._ack = move
+    client._held = [_message(i, "held", "ambient") for i in ("a", "b")]
+
+    async def scenario():
+        await client.claim("sid")
+        await client.confirm_claim()
+        await client._dispatch_notify("later", "stale", _message_meta("ambient"))
+
+    anyio.run(scenario)
+    assert acked == ["a"]
+    assert not client._confirmed and not client._ack_pending
+    assert not client._resumed and not client._held

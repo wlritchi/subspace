@@ -1,9 +1,9 @@
 # vim: filetype=python
 """End-to-end tests for delivery at resume: the real server, a relay that runs
 under a stand-in for the Claude Code process, and the hooks' handoff code. A
-session that was away and gets a prompt has the messages that passed its
-threshold in the prompt hook's output once, and not as a channel event. A
-resume with no prompt gets them as a channel event when the hold ends. A start
+session that was away and gets a prompt has both quiet and urgent messages
+in the prompt hook's output. Without a prompt, only an urgent message
+can trigger a channel event when the hold ends. A start
 that is not a resume declines, and the messages reach the channel as before."""
 
 import importlib.util
@@ -97,7 +97,7 @@ async def _resumed_session(
         yield read, write, socket
 
 
-async def _setup_room(stack: h.Stack) -> None:
+async def _setup_room(stack: h.Stack, *, urgent: bool = True) -> None:
     """agent-a and agent-b join #room; then B goes away and A posts an urgent
     message (passes B's 'direct' threshold) and a quiet one (held)."""
     async with stack.session("sid-B") as (read, write):
@@ -114,14 +114,15 @@ async def _setup_room(stack: h.Stack) -> None:
         assert "Registered as 'agent-a'" in text
         text, _ = await h.mcp_call(read, write, 3, "join_channel", {"channel": "room"})
         assert "Joined #room" in text
-        text, _ = await h.mcp_call(
-            read,
-            write,
-            4,
-            "post",
-            {"channel": "room", "body": "all hands", "severity": "high"},
-        )
-        assert "Posted to #room" in text
+        if urgent:
+            text, _ = await h.mcp_call(
+                read,
+                write,
+                4,
+                "post",
+                {"channel": "room", "body": "all hands", "severity": "high"},
+            )
+            assert "Posted to #room" in text
         text, _ = await h.mcp_call(
             read, write, 5, "post", {"channel": "room", "body": "fyi thing"}
         )
@@ -152,21 +153,19 @@ def test_resume_puts_held_messages_into_the_first_prompt(
                 )
                 context = output["hookSpecificOutput"]["additionalContext"]
                 assert "all hands" in context and "agent-a" in context
-                assert "fyi thing" not in context  # below the threshold: held
+                assert "fyi thing" in context
 
                 # The claimed message does not also arrive as a channel event.
                 assert (
                     await h.mcp_await_channel_with(read, "all hands", timeout=4) is None
                 )
 
-                # The quiet one is still there for catch_up. The claimed one is
-                # acked: the first catch_up repeats it once, under the resume
-                # header, for a model that missed the hook context.
+                # The first catch_up repeats the resume context once.
                 text, _ = await h.mcp_call(read, write, 2, "catch_up")
                 assert "fyi thing" in text
                 resumed, _, held = text.partition("Held agent messages")
                 assert "Already delivered at resume" in resumed
-                assert "all hands" in resumed and "all hands" not in held
+                assert "all hands" in resumed and "fyi thing" in resumed and not held
                 text, _ = await h.mcp_call(read, write, 3, "catch_up")
                 assert "all hands" not in text
 
@@ -189,7 +188,7 @@ def test_start_that_is_not_a_resume_declines(tmp_path, short_dir, monkeypatch):
                 # channel well before the hold would end on its own.
                 event = await h.mcp_await_channel_with(read, "all hands", timeout=10)
                 assert event is not None
-                assert "fyi thing" not in event.params["content"]
+                assert event.params["content"].count("all hands") == 1
 
         anyio.run(scenario)
 
@@ -221,14 +220,40 @@ def test_resume_with_no_prompt_delivers_on_the_channel(
                     read, "all hands", timeout=RESUME_HOLD_SECONDS + 15
                 )
                 assert event is not None
-                assert "fyi thing" not in event.params["content"]
+                assert "fyi thing" in event.params["content"]
 
                 assert not await prompt.claim(socket, "sid-B", emitted.append)
                 assert emitted == []
                 # The channel delivery acked it: catch_up does not show it.
                 text, _ = await h.mcp_call(read, write, 2, "catch_up")
-                assert "fyi thing" in text
+                assert "fyi thing" not in text
                 assert "all hands" not in text
                 assert "Already delivered at resume" not in text
+
+        anyio.run(scenario)
+
+
+def test_quiet_only_waits_for_an_ordinary_prompt(tmp_path, short_dir, monkeypatch):
+    with h.core(tmp_path) as stack:
+
+        async def scenario():
+            await _setup_room(stack, urgent=False)
+            async with _resumed_session(stack, short_dir, "sid-B", monkeypatch) as (
+                read,
+                write,
+                socket,
+            ):
+                assert await start.handoff(socket, "sid-B", "startup")
+                assert (
+                    await h.mcp_await_channel_with(read, "fyi thing", timeout=4) is None
+                )
+                emitted = []
+                assert await prompt.claim(socket, "sid-B", emitted.append, quiet=True)
+                assert "fyi thing" in emitted[0]
+                assert not await prompt.claim(
+                    socket, "sid-B", emitted.append, quiet=True
+                )
+                text, _ = await h.mcp_call(read, write, 2, "catch_up")
+                assert "fyi thing" not in text
 
         anyio.run(scenario)
