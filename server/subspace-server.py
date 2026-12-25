@@ -638,6 +638,7 @@ class Connection:
         # The session id as the client sent it in register, for example
         # "@<handle>". Each notify carries it.
         self.session_id: str | None = None
+        self.reply_harness: str | None = None
         self.inflight: set[str] = set()  # notification ids sent, awaiting ack
         self.topic_truncations: dict[str, tuple[str, int]] = {}  # id -> (topic, count)
         self.wake = asyncio.Event()  # set to nudge the dispatch loop to deliver now
@@ -870,6 +871,25 @@ async def _dispatch_loop(conn: Connection) -> None:
         account = _scope(key) if key else None
         try:
             if key and account is not None:
+                for hint in _reply_hints(key):
+                    if (
+                        conn.reply_harness != hint["harness"]
+                        or conn.session_id != hint["session_id"]
+                    ):
+                        continue
+                    meta = {k: hint[k] for k in ("harness", "ticket", "mode")}
+                    if not await _send_notify(
+                        conn,
+                        key,
+                        {
+                            "type": proto.NOTIFY,
+                            "id": "reply:" + hint["ticket"],
+                            "content": "",
+                            "meta": {"kind": "request_reply", **meta},
+                        },
+                    ):
+                        return
+                    _check_attached(conn, key)
                 due = WAKES.pending(key) if "schedule" in account.permissions else []
                 for entry in due:
                     # An ack on another connection of the session can clear
@@ -1262,6 +1282,9 @@ async def _handle_register(conn: Connection, msg: dict) -> None:
         if sessions.is_valid_harness(raw_harness)
         else None
     )
+    conn.reply_harness = (
+        harness if not handle and msg.get("request_replies") is True else None
+    )
     key = sessions.session_key(conn.account_id, session_id)
     if handle and SESSIONS.get(key) is None:
         holder = SESSIONS.by_handle(conn.account_id, handle)
@@ -1275,6 +1298,12 @@ async def _handle_register(conn: Connection, msg: dict) -> None:
     if harness is not None:
         SESSIONS.set_harness(key, harness)
     record = SESSIONS.get(key)
+    if record is not None and harness is not None and not handle:
+        capable = conn.reply_harness is not None
+        if record.request_replies != capable:
+            record.request_replies = capable
+            SESSIONS.persist(record)
+        conn.wake.set()
     if record is not None and record.moved_to:
         # For example the relay of an agents-view host that reconnects after the
         # move: tell it again, so that it stops using the old id.
@@ -1478,6 +1507,8 @@ def _handle_ack(conn: Connection, msg: dict) -> None:
     key = conn.session_key
     if not isinstance(nid, str) or not nid or key is None:
         return
+    if nid.startswith("reply:"):
+        return  # Only Hyperspace can settle a reply.
     # Any ack means this session's client just surfaced a delivery into a runnable
     # context — stamp last_acked for the context-wedge liveness signal (a connected
     # session that stops acking while messages pend is the wedge fingerprint).
@@ -2013,6 +2044,100 @@ def _scheduled_wake_items(key: str) -> list[dict]:
     return [e for e in WAKES.pending(key) if not e["pending"].get("woken")]
 
 
+# The durable queue is the Hyperspace event log. Only cache routing
+# hints here. Poll again after failure, a lost notify, restart or ACK loss.
+REPLY_HINTS: dict[str, tuple[accounts.Webhook, list[dict]]] = {}
+
+
+def _reply_hints(key: str) -> list[dict]:
+    source = REPLY_HINTS.get(key)
+    if not source:
+        return []
+    record = SESSIONS.get(key)
+    target = _webhook_for(key)
+    if (
+        not record
+        or record.moved_to
+        or not record.request_replies
+        or not target
+        or target[1] is not source[0]
+    ):
+        return []
+    return [h for h in source[1] if h["harness"] == record.harness]
+
+
+def _immediate_reply(key: str) -> dict | None:
+    return next((h for h in _reply_hints(key) if h["mode"] == "immediate"), None)
+
+
+async def _poll_replies(account: accounts.Account, hook: accounts.Webhook) -> None:
+    url = hook.url.removesuffix("/wake/{harness}") + "/reply-notifications"
+    found: dict[str, list[dict]] = {}
+    after = 0
+    async with httpx.AsyncClient(timeout=WAKE_TIMEOUT_SECONDS) as client:
+        while True:
+            if ACCOUNTS.get(account.id) is not account:
+                return
+            response = await client.get(
+                url,
+                headers={"Authorization": "Bearer " + hook.bearer_key()},
+                params={"after": after},
+            )
+            response.raise_for_status()
+            page = response.json()
+            for hint in page["replies"]:
+                if (
+                    not isinstance(hint, dict)
+                    or hint.get("mode") not in ("immediate", "queued")
+                    or not isinstance(hint.get("ticket"), str)
+                    or not re.fullmatch("[a-f0-9]{32}", hint["ticket"])
+                    or not isinstance(hint.get("session_id"), str)
+                    or not re.fullmatch(
+                        r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", hint["session_id"]
+                    )
+                    or not isinstance(hint.get("harness"), str)
+                    or not re.fullmatch("[a-z0-9][a-z0-9-]{0,31}", hint["harness"])
+                ):
+                    continue
+                key = sessions.session_key(account.id, hint["session_id"])
+                found.setdefault(key, []).append(
+                    {
+                        field: hint[field]
+                        for field in ("harness", "session_id", "ticket", "mode")
+                    }
+                )
+            if "next" not in page:
+                break
+            if not isinstance(page["next"], int) or page["next"] <= after:
+                raise ValueError("invalid cursor")
+            after = page["next"]
+    if ACCOUNTS.get(account.id) is not account:
+        return
+    for key in list(REPLY_HINTS):
+        if sessions.split_key(key)[0] == account.id and key not in found:
+            del REPLY_HINTS[key]
+    for key, hints in found.items():
+        REPLY_HINTS[key] = hook, hints
+        if _reply_hints(key):
+            _wake(key)
+
+
+async def _reply_loop() -> None:
+    while True:
+        for account in list(ACCOUNTS.accounts.values()):
+            hook = account.webhook("")
+            if hook and hook.request_replies:
+                try:
+                    await _poll_replies(account, hook)
+                except Exception as exc:
+                    # Never log a credential, URL, response body or ticket.
+                    print(
+                        f"subspace: reply poll failed: {type(exc).__name__}",
+                        file=sys.stderr,
+                    )
+        await asyncio.sleep(3)
+
+
 def _poke_webhook(key: str) -> None:
     """Make the session's wake task check whether a wake is due. Start the task
     if the session has a webhook and no task runs."""
@@ -2052,7 +2177,7 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
                 for due in (
                     wake.due_at(
                         live=_live(key),
-                        has_new=bool(items or prs),
+                        has_new=bool(items or prs or _immediate_reply(key)),
                         last_seen=record.last_seen,
                         sent_at=record.wake_sent_at,
                         grace=webhook.grace_seconds,
@@ -2079,6 +2204,9 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
                 except TimeoutError:
                     pass
                 continue
+            if not (items or prs or scheduled):
+                await _send_reply_wake(key, webhook)
+                return
             await _send_wake(key, account, webhook, items, scheduled, prs)
     except Exception as exc:  # noqa: BLE001 - log; the next poke starts a new task
         # Only the type: the message of an HTTP client error can hold the key.
@@ -2089,6 +2217,39 @@ async def _webhook_loop(key: str, event: asyncio.Event) -> None:
     finally:
         if WAKE_TASKS.get(key, (None,))[0] is asyncio.current_task():
             del WAKE_TASKS[key]
+
+
+async def _send_reply_wake(key: str, webhook: accounts.Webhook) -> None:
+    """Keep the conditional wake separate. A reply can never reopen a
+    session, even if a scheduled wake or DM also waits for it."""
+    hint = _immediate_reply(key)
+    if not hint:
+        return
+    started = time.time()
+    for delay in (0.0, *_wake_retry_delays()):
+        if delay:
+            await asyncio.sleep(delay)
+        record = SESSIONS.get(key)
+        if (
+            not record
+            or _live(key)
+            or record.last_seen > started
+            or _immediate_reply(key) != hint
+            or _webhook_for(key)[1] is not webhook
+        ):
+            return
+        url = (
+            webhook.url.removesuffix("/wake/{harness}")
+            + f"/sessions/{record.harness}/{record.session_id}/requests/wake"
+        )
+        status, _ = await _post_webhook(
+            url, webhook.bearer_key(), {"ticket": hint["ticket"]}
+        )
+        if not wake.retryable(status):
+            break
+    if SESSIONS.get(key) is record and record.last_seen <= started:
+        record.wake_sent_at = started
+        SESSIONS.persist(record)
 
 
 async def _send_wake(
@@ -3519,6 +3680,7 @@ async def main() -> None:
         _poke_webhook(record.key)
     WAKE_TIMER = asyncio.Event()
     asyncio.create_task(_wake_timer_loop())
+    asyncio.create_task(_reply_loop())
     asyncio.create_task(_reaper_loop())
     asyncio.create_task(_credential_check_loop())
 

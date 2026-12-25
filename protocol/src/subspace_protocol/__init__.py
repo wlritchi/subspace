@@ -371,6 +371,16 @@ class SessionMovedMeta(TypedDict):
     threshold: Literal["direct"]
 
 
+class RequestReplyMeta(TypedDict):
+    """Opaque hint for a relay that registered request_replies. Only
+    Hyperspace can release the reply and record harness acceptance."""
+
+    kind: Literal["request_reply"]
+    harness: str
+    mode: Literal["immediate", "queued"]
+    ticket: str
+
+
 NotifyMeta = (
     CallbackMeta
     | PrTruncatedMeta
@@ -381,6 +391,7 @@ NotifyMeta = (
     | MultipleConnectionsMeta
     | HandleLostMeta
     | SessionMovedMeta
+    | RequestReplyMeta
     | WakeMeta
 )
 
@@ -407,6 +418,7 @@ class Register(TypedDict):
     type: Literal["register"]
     session_id: str | None
     harness: NotRequired[str]
+    request_replies: NotRequired[bool]
 
 
 class Ack(TypedDict):

@@ -226,6 +226,7 @@ class Webhook:
     # A file that holds the key, read for each wake, so that the key can change
     # without a restart (for example, a mounted Kubernetes Secret).
     key_file: str = ""
+    request_replies: bool = False
     grace_seconds: float = DEFAULT_WAKE_GRACE_SECONDS
     cooldown_seconds: float = DEFAULT_WAKE_COOLDOWN_SECONDS
 
@@ -416,7 +417,15 @@ def _parse_webhook(raw: object, where: str) -> Webhook:
         raise AccountsError(f"{where} must be a table")
     _check_keys(
         raw,
-        {"handle", "url", "key", "key_file", "grace_seconds", "cooldown_seconds"},
+        {
+            "handle",
+            "url",
+            "key",
+            "key_file",
+            "grace_seconds",
+            "cooldown_seconds",
+            "request_replies",
+        },
         where,
     )
     # No handle: the account's webhook.
@@ -450,7 +459,22 @@ def _parse_webhook(raw: object, where: str) -> Webhook:
         raise AccountsError(f"{where}: key_file must be an absolute path")
     if key and key_file:
         raise AccountsError(f"{where}: set key or key_file, not both")
+    replies = raw.get("request_replies", False)
+    if not isinstance(replies, bool) or (
+        replies
+        and (
+            handle
+            or not (key or key_file)
+            or not url.endswith("/v1/wake/{harness}")
+            or parsed.query
+            or parsed.fragment
+        )
+    ):
+        raise AccountsError(
+            f"{where}: request_replies needs a keyed account webhook ending in /v1/wake/{{harness}}"
+        )
     return Webhook(
+        request_replies=replies,
         handle=handle,
         url=url,
         key=key,

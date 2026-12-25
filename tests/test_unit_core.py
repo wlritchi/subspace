@@ -626,3 +626,133 @@ def test_only_409_pauses_offline_pr_polling(server, tmp_path, monkeypatch, statu
     asyncio.run(server._send_wake(key, account, hook, [(1, {"id": "message"})]))
     assert server._poll_for(key)
     assert tracker.wake.is_set() == (status == 409)
+
+
+@pytest.mark.parametrize("change", ["moved", "harness", "revoked", "live", "retry"])
+def test_conditional_reply_wake(server, tmp_path, monkeypatch, change):
+    registry = sessions.SessionRegistry(tmp_path)
+    record = registry.ensure("bots/one", now=1)
+    record.request_replies = True
+    record.harness = "codex"
+    key = record.key
+    hook = accounts.Webhook(
+        "", "https://example.invalid/v1/wake/{harness}", key="key", request_replies=True
+    )
+    account = accounts.Account(id="bots", webhooks=(hook,))
+    hint = {
+        "harness": "codex",
+        "session_id": "one",
+        "mode": "queued",
+        "ticket": "a" * 32,
+    }
+    monkeypatch.setattr(server, "SESSIONS", registry, raising=False)
+    monkeypatch.setattr(server, "REPLY_HINTS", {key: (hook, [hint])})
+    monkeypatch.setattr(server, "_scope", lambda _: account)
+    live = False
+    monkeypatch.setattr(server, "_live", lambda _: live)
+    monkeypatch.setattr(server, "_wake_retry_delays", lambda: [0.001])
+    assert server._immediate_reply(key) is None
+    assert not server._reply_hints("other/one")
+    hint["mode"] = "immediate"
+    posts = []
+
+    async def post(url, bearer, body):
+        nonlocal account, live
+        assert bearer == "key"
+        assert url == "https://example.invalid/v1/sessions/codex/one/requests/wake"
+        posts.append(body)
+        if change == "moved":
+            record.moved_to = "bots/two"
+        elif change == "harness":
+            record.harness = "agy"
+        elif change == "revoked":
+            account = None
+        elif change == "live":
+            live = True
+        return 503, b""
+
+    monkeypatch.setattr(server, "_post_webhook", post)
+    asyncio.run(server._send_reply_wake(key, hook))
+    assert posts == [{"ticket": "a" * 32}] * (2 if change == "retry" else 1)
+
+
+def test_reply_feed_and_dispatch(server, tmp_path, monkeypatch):
+    import httpx
+
+    registry = sessions.SessionRegistry(tmp_path)
+    record = registry.ensure("bots/one", now=1)
+    record.harness = "codex"
+    record.request_replies = True
+    key = record.key
+    hook = accounts._parse_webhook(
+        {
+            "url": "https://example.invalid/v1/wake/{harness}",
+            "key": "api",
+            "request_replies": True,
+        },
+        "test",
+    )
+    account = accounts.Account(id="bots", webhooks=(hook,))
+    monkeypatch.setattr(server, "ACCOUNTS", {"bots": account}, raising=False)
+    monkeypatch.setattr(server, "SESSIONS", registry, raising=False)
+    monkeypatch.setattr(server, "REPLY_HINTS", {})
+    monkeypatch.setattr(server, "_wake", lambda _: None)
+    hint = {
+        "harness": "codex",
+        "session_id": "one",
+        "mode": "immediate",
+        "ticket": "f" * 32,
+    }
+
+    def feed(request):
+        assert request.url.path == "/v1/reply-notifications"
+        assert request.headers["Authorization"] == "Bearer api"
+        if request.url.params["after"] == "0":
+            return httpx.Response(
+                200, json={"replies": [{**hint, "session_id": "../one"}], "next": 3}
+            )
+        assert request.url.params["after"] == "3"
+        return httpx.Response(200, json={"replies": [{**hint, "untrusted": "discard"}]})
+
+    transport = httpx.MockTransport(feed)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        server.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(transport=transport, **kwargs),
+    )
+    asyncio.run(server._poll_replies(account, hook))
+    assert server._reply_hints(key) == [hint]
+    sent = []
+
+    async def send(conn, key, payload):
+        sent.append(payload)
+        return True
+
+    monkeypatch.setattr(server, "_send_notify", send)
+
+    async def dispatch(harness):
+        conn = server.Connection(None, "bots", "credential", "")
+        conn.session_key = key
+        conn.session_id = "one"
+        conn.reply_harness = harness
+        task = asyncio.create_task(server._dispatch_loop(conn))
+        await asyncio.wait_for(conn.delivered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server._handle_ack(conn, {"id": "reply:" + hint["ticket"]})
+
+    for harness in (None, "agy", "codex"):
+        asyncio.run(dispatch(harness))
+    (frame,) = sent
+    assert frame["content"] == ""
+    assert frame["meta"] == {
+        "kind": "request_reply",
+        "harness": "codex",
+        "mode": "immediate",
+        "ticket": hint["ticket"],
+    }
+    assert server._reply_hints(key) == [hint] and not record.last_acked
+    record.moved_to = "bots/two"
+    assert not server._reply_hints(key)
