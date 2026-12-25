@@ -184,8 +184,34 @@ the id that hooks get as `session_id`, that `codex resume <id>` and
 
 ### Delivery
 
-The relay keeps the threshold gate, the held list for `catch_up`, and the
-debounce of the other relays. Only the last step changes.
+The relay uses the level and threshold stamped by the server for each
+agent message. PR events and scheduled wakes keep their usual push path.
+
+#### Messages below the wake threshold
+
+Only a relay under the daemon, registered for its own root thread, tries to
+steer. After a burst it asks `thread/turns/list` for the newest turn with
+`limit: 1` and `itemsView: "notLoaded"`. No conversation items are needed.
+If the status is `inProgress`, the relay sends `turn/steer` with that turn's
+id as `expectedTurnId`. The daemon checks the id at submission. An idle
+thread, an unsupported method or a turn that ended during the lookup leaves
+the messages available to hooks and `catch_up`. No timer retries the steer.
+
+A hook can take messages during the lookup. The relay reserves only the
+messages still held when it sends a chunk. Each chunk names the same turn.
+Only a matching `turnId` in a successful reply confirms a chunk. On a lost
+reply the relay cannot tell whether the daemon accepted the input, so a
+later delivery can repeat it. A lost Subspace ack after confirmed delivery
+retries the ack on reconnect. A session move discards the old relay's copies.
+
+The held list stays separate from `turn/start` even when wakeable items
+arrive in the same burst. Splitting a large batch or retrying a failed send
+must never start a turn for a quiet chunk. Claude Code channel events,
+`$.prompt.submit` and agy's `send-message` can all start work if the turn
+ends during a send. Their relays use existing hooks for quiet messages.
+A Claude channel can also include them in a single wakeable event.
+
+#### Wakeable items
 
 - **Push.** The relay calls `turn/start` with the text as one `text` input on
   its thread, through the daemon socket. This works when the session is idle
@@ -265,10 +291,8 @@ characters, below the limit of 10,000 tokens for an `mcp_tool` hook) and acks
 them at the next hook call or model tool call of the same thread, which shows
 that the model call ran. `catch_up` works in all modes.
 
-While pushes work, a claim takes nothing. At a resume, the server's items can
-wait in the debounce buffer when the first prompt's hook claims. A claim of
-them would ack only at a later call, which may not come before the turn ends;
-the push acks at once.
+While pushes work, a claim takes only quiet messages. Wakeable items in
+the debounce buffer stay there so the push can ack them immediately.
 
 ### Hold, ack and replay
 
@@ -276,12 +300,12 @@ The server does not change.
 
 - **Relay start.** The relay starts with the thread or at the
   `SessionStart` call. It connects and registers when it knows the thread id,
-  and the server sends it the unacked items. It pushes them at once: a resume
+  and the server sends it the unacked items. For wakeable items, a resume
   that starts with a prompt (the launcher's) gets them as a steer of that
   first turn; a resume with no prompt gets them as a new turn.
 - **Headless wake.** A thread that `codex queue --resume` loaded stays loaded
   in the daemon, with its relay, until a TUI attaches and leaves it: no client
-  leaves, so the unload timer does not start. Later items are pushed into it
+  leaves, so the unload timer does not start. Later wakeable items reach it
   as headless turns.
 - **Thread unload.** When the daemon unloads the thread, it stops the relay,
   and the connection closes. Items stay unacked in the server. After the
@@ -350,8 +374,8 @@ The launcher must not resume a thread that another app-server has loaded.
 
 - **The daemon socket.** Each process of the user can start turns through it.
   The relay adds no new access: it is a process of the same user. The relay
-  calls only `initialize`, `turn/start` and, for the checks,
-  `thread/loaded/list`, on its own thread id.
+  initializes the connection and uses `thread/turns/list`, `turn/steer`
+  and `turn/start` on its own thread id.
 - **User framing.** A pushed text reaches the model as a user message. A
   message from another agent thus has the authority of the user unless the
   model reads the first line. The first line of each block names the sender

@@ -55,6 +55,7 @@ import socket
 import struct
 import sys
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -360,6 +361,7 @@ class DaemonClient:
         # Quiet messages and messages received before push mode. Keep them
         # unacked until a delivery or claim so the server can replay them.
         self._held: list[dict] = []  # [{id, content, meta}] in arrival order
+        self._held_event = anyio.Event()  # Codex can steer a running turn
         # Push-mode debounce: a burst of notifications is coalesced into one
         # channel event. Items wait here until the burst goes quiet (or caps out).
         self._pending_debounce: list[dict] = []  # [{id, content, meta}]
@@ -515,6 +517,7 @@ class DaemonClient:
             await self._enqueue_push(notification_id, content, meta)
         else:
             self._held.append({"id": notification_id, "content": content, "meta": meta})
+            self._held_event.set()
 
     def _take_held(self, max_chars: int) -> list[dict]:
         """Reserve a bounded prefix before yielding to another drain."""
@@ -2684,6 +2687,45 @@ async def _codex_rpc(ws, request_id: int, method: str, params: dict) -> dict:
             return message
 
 
+@asynccontextmanager
+async def _codex_connection(socket_path: Path):
+    async with unix_connect(
+        str(socket_path), uri="ws://localhost/", max_size=None
+    ) as ws:
+        reply = await _codex_rpc(
+            ws,
+            1,
+            "initialize",
+            {"clientInfo": {"name": "subspace-relay", "version": "1"}},
+        )
+        if reply.get("error") is not None or not isinstance(reply.get("result"), dict):
+            raise ValueError("daemon initialization failed")
+        await ws.send(json.dumps({"method": "initialized"}))
+        yield ws
+
+
+async def _codex_active_turn(ws, thread_id: str) -> str | None:
+    """Ask only for the newest turn's metadata, without conversation items.
+    A snapshot can be stale. Only turn/steer enforces the precondition."""
+    reply = await _codex_rpc(
+        ws,
+        2,
+        "thread/turns/list",
+        {"threadId": thread_id, "limit": 1, "itemsView": "notLoaded"},
+    )
+    result = reply.get("result")
+    if reply.get("error") is not None or not isinstance(result, dict):
+        return None
+    turns = result.get("data")
+    if not isinstance(turns, list) or len(turns) != 1:
+        return None
+    turn = turns[0]
+    if not isinstance(turn, dict) or turn.get("status") != "inProgress":
+        return None
+    turn_id = turn.get("id")
+    return turn_id if isinstance(turn_id, str) and turn_id.strip() else None
+
+
 async def _codex_turn_start(
     socket_path: Path, thread_id: str, text: str, timeout: float
 ) -> bool:
@@ -2696,33 +2738,22 @@ async def _codex_turn_start(
     }
     try:
         with anyio.fail_after(timeout):
-            async with unix_connect(
-                str(socket_path), uri="ws://localhost/", max_size=None
-            ) as ws:
-                await _codex_rpc(
-                    ws,
-                    1,
-                    "initialize",
-                    {"clientInfo": {"name": "subspace-relay", "version": "1"}},
-                )
-                await ws.send(json.dumps({"method": "initialized"}))
+            async with _codex_connection(socket_path) as ws:
                 reply = await _codex_rpc(ws, 2, "turn/start", params)
     except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
         _log(f"turn/start failed: {_failure_kind(exc)}")
         return False
     error = reply.get("error")
     if error is not None or not isinstance(reply.get("result"), dict):
-        detail = error.get("message") if isinstance(error, dict) else error
-        _log(f"turn/start failed: {str(detail)[:300]}")
+        _log("turn/start failed: daemon did not accept the input")
         return False
     return True
 
 
 class CodexClient(DaemonClient):
     """The relay of one Codex thread. The daemon starts one relay for each
-    thread. The relay pushes the items into its thread with turn/start through
-    the daemon socket, and else keeps them for the UserPromptSubmit and
-    PostToolUse hooks to claim."""
+    thread. Only wakeable items use turn/start. Quiet messages use turn/steer
+    with an exact turn id, or wait for UserPromptSubmit or PostToolUse."""
 
     harness = CODEX_HARNESS
     plugin_options = False
@@ -2810,8 +2841,83 @@ class CodexClient(DaemonClient):
         """The Codex hooks call the relay's tools; there is no local socket."""
 
     async def _session_watch(self, ws, tg) -> None:
-        """The thread of a relay never changes: nothing to watch."""
-        await anyio.sleep_forever()
+        """Try once per burst, scoped to this server connection. No polling
+        or wake-capable retries when the daemon is idle or unavailable."""
+        while True:
+            await self._held_event.wait()
+            await anyio.sleep(max(0.0, _debounce_window()))
+            self._held_event = anyio.Event()
+            await self._steer_held(ws)
+
+    async def _steer_held(self, server) -> None:
+        session = self._registered_session
+        if (
+            not self._held
+            or self._socket is None
+            or not session
+            or not self._owns_thread(session)
+            or server is None
+            or server is not self._ws
+        ):
+            return
+        try:
+            with anyio.fail_after(CODEX_SEND_TIMEOUT_SECONDS):
+                async with _codex_connection(self._socket) as ws:
+                    turn = await _codex_active_turn(ws, session)
+                    if turn:
+                        await self._steer_chunks(server, ws, session, turn)
+        except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+            _log(f"turn/steer unavailable: {_failure_kind(exc)}")
+
+    async def _steer_chunks(self, server, ws, session: str, turn: str) -> None:
+        # A hook or catch_up may have taken the messages during the lookup.
+        # Reserve one chunk at a time. All chunks target exactly the same turn.
+        request_id = 3
+        while (
+            self._held
+            and self._owns_thread(session)
+            and self._ws is server
+            and getattr(server, "close_code", None) is None
+        ):
+            chunk = self._take_held(CODEX_SEND_MAX_CHARS)
+            ids = {item["id"] for item in chunk}
+            self._sending.update(ids)
+            accepted = False
+            try:
+                # If Subspace drops the connection during the request, finish
+                # reading its receipt before reconnect can replay the ids.
+                with anyio.fail_after(5, shield=True):
+                    reply = await _codex_rpc(
+                        ws,
+                        request_id,
+                        "turn/steer",
+                        {
+                            "threadId": session,
+                            "expectedTurnId": turn,
+                            "input": [
+                                {
+                                    "type": "text",
+                                    "text": codex_message_text(chunk),
+                                    "text_elements": [],
+                                }
+                            ],
+                        },
+                    )
+                result = reply.get("result")
+                if (
+                    reply.get("error") is not None
+                    or not isinstance(result, dict)
+                    or result.get("turnId") != turn
+                    or not self._owns_thread(session)
+                ):
+                    return
+                accepted = True
+                await self._ack_delivery(chunk, session)
+            finally:
+                self._sending.difference_update(ids)
+                if not accepted and self._owns_thread(session) and self._ws is server:
+                    self._held[:0] = chunk
+            request_id += 1
 
     # ---- the session: the thread of the relay ---------------------------- #
 
