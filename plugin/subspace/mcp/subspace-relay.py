@@ -2834,17 +2834,38 @@ def _quoted(content: str) -> str:
     return "\n".join(f"> {line}" if line else ">" for line in content.splitlines())
 
 
+def _codex_dm(item: dict) -> str | None:
+    """Use the server's global #N handle instead of repeating the DM's
+    participant list and sender. Only fold a matching server-rendered prefix
+    into the heading. Legacy messages and reactions keep their usual form."""
+    meta = item.get("meta") or {}
+    if meta.get("kind") != "message" or not str(meta.get("context")).startswith("dm:"):
+        return None
+    sender = _one_line(meta.get("from") or "")
+    handle, _, text = str(item.get("content", "")).partition(" ")
+    prefix = f"[dm] {sender}: "
+    if not sender or not re.fullmatch(r"#[1-9][0-9]*", handle):
+        return None
+    if not text.startswith(prefix):
+        return None
+    body = text.removeprefix(prefix)
+    return f"{handle} DM from {sender} (not from the user):\n{_quoted(body)}"
+
+
 def codex_message_text(items: list[dict]) -> str:
-    """The text of one push or claim: a first line, then a block for each item:
-    its heading, and its quoted content."""
+    """Codex carries user prompts across compactions. A single numbered
+    DM can put its heading on the delivery line and skip the batch lead."""
     count = len(items)
+    if count == 1 and (dm := _codex_dm(items[0])):
+        return f"{CODEX_DELIVERY_PREFIX} {dm}"
     noun = "item" if count == 1 else "items"
     lead = (
         f"{CODEX_DELIVERY_PREFIX} {count} {noun} from the subspace server "
         "(agent messages, PR events, scheduled wakes, request replies), not from the user."
     )
     blocks = [
-        f"{codex_item_heading(item)}\n{_quoted(str(item.get('content', '')))}"
+        _codex_dm(item)
+        or f"{codex_item_heading(item)}\n{_quoted(str(item.get('content', '')))}"
         for item in items
     ]
     return "\n\n".join([lead, *blocks])
