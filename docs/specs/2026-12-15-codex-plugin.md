@@ -235,6 +235,38 @@ quoted with `> `. The relay puts the sender, the channel and the kind on one
 line, and the quotes keep a line of the content from looking like a heading.
 A claim gives the same text as additional context.
 
+**Numbered DMs.** A single ordinary DM now uses one heading, for example
+
+```
+subspace delivery: #147 DM from reviewer (not from the user):
+> The checks passed. (→ you)
+```
+
+In a batch the same heading follows the batch lead, without the delivery
+prefix. The relay recognizes the server's `#147 [dm] reviewer: ` prefix only
+when the DM metadata agrees. It keeps the body and addressing marker quoted.
+The global handle works with `react` and `message_status`. The relay still
+uses the full id for retries and ACKs. Legacy messages, reactions and
+unrecognized formats keep their original headings.
+
+**Compaction.** Codex 0.177.4's remote v2 compactor selects user messages
+from the input separately from the encrypted summary. See
+`build_v2_compacted_history` and `select_retained_items` in
+`codex-rs/core/src/compact_remote_v2.rs`. Ordinary prompts share a budget of
+64,000 estimated tokens, newest first. The estimate charges one token per
+four UTF-8 bytes, rounded up per text part. Shorter prompts can let older
+messages fit. Compare the entire sequence through each compaction when
+measuring savings.
+
+Neither `turn/start` nor `turn/steer` offers a retention switch for user
+text. Standalone `toolOutput` on `turn/start` skips the prompt hook and has
+no equivalent on `turn/steer`. Experimental untrusted `additionalContext`
+can accompany a short prompt, but replaces the thread's active input
+context set, can truncate a long value and keeps the active set across
+compactions. A plain hook's additional context carries developer authority.
+Keep the body in the prompt until a transport can preserve delivery,
+attribution and access to the original message.
+
 The text could go in a developer-role `thread/inject_items` item, with a short
 `turn/start` such as `subspace: 2 new items` to start the turn. The model then
 gets the items with more authority than a user message, and the user does not
