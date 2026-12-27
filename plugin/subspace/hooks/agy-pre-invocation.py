@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # vim: filetype=python
 """agy PreInvocation hook: before each model call, claim the items that the
-subspace relay holds for this conversation, and put them into the call as one
-system message.
+subspace relay holds for this conversation, and put them into the call as
+system messages.
 
 The relay holds items when it has no route to send them with (see
 docs/specs/2026-12-10-agy-plugin.md in the subspace repo). The claim has a
 "done" step: the relay acks the items only after this hook has written them.
-If the hook ends before that, the relay keeps them for the next claim.
+Hyperspace replies also need a matching PostInvocation. If this hook ends
+early, Hyperspace can offer the reply again after its claim expires.
 
 The relay also says when the agent should run subspace-agy-connect, which
 gives the relay the route, and when the turn can have started before agy
@@ -41,8 +42,9 @@ RELAY_START_SECONDS = 30.0
 # that wait for it.
 CONNECT_SECONDS = 1.0
 STARTING_CONNECT_SECONDS = 10.0
-# The first claim of a session waits up to 5 s in the relay for the server.
-REPLY_SECONDS = 8.0
+# The first sync can take 5 s and the local delivery CLI at most 10 s.
+# Leave room for both inside the hook timeout, even on a cold start.
+REPLY_SECONDS = 17.0
 
 
 def connect_request(plugin_root: Path) -> str:
@@ -72,6 +74,11 @@ def build_output(reply: dict, plugin_root: Path) -> dict:
         # type that it does not expect, and the relay then acks items that
         # the model never got.
         steps.append({"systemMessage": {"systemMessage": content}})
+    # Keep the Hyperspace record separate from ordinary notifications. An
+    # older hook ignores this field and cannot confirm the record.
+    record = reply.get("request_reply")
+    if isinstance(record, str) and record:
+        steps.append({"systemMessage": {"systemMessage": record}})
     if reply.get("ask_connect"):
         steps.append({"systemMessage": {"systemMessage": connect_request(plugin_root)}})
     if reply.get("ask_new_turn"):
@@ -90,10 +97,13 @@ async def claim(
     plugin_root: Path,
     connect_seconds: float = CONNECT_SECONDS,
     invocation_num: int | None = None,
+    initial_steps: int | None = None,
 ) -> bool:
     """Claim, write the output, and confirm. Returns False if nothing was
     written."""
-    connection = await hook_ipc.connect(socket_path, time.monotonic() + connect_seconds)
+    connection = await hook_ipc.connect(
+        socket_path, time.monotonic() + connect_seconds, limit=2 << 20
+    )
     if connection is None:
         return False
     reader, writer = connection
@@ -105,8 +115,11 @@ async def claim(
                 "type": "claim",
                 "conversation_id": conversation_id,
                 "invocation_num": invocation_num,
+                "initial_steps": initial_steps,
             },
         )
+        # An escaped Unicode request with all its choices can exceed the
+        # default 64 KiB line limit. Bound it, but do not truncate the event.
         line = await asyncio.wait_for(reader.readline(), REPLY_SECONDS)
         reply = json.loads(line)
         if not isinstance(reply, dict) or reply.get("type") != "claimed":
@@ -116,7 +129,10 @@ async def claim(
             return False
         _write(output)
         written = True
-        if reply.get("count"):
+        record = reply.get("request_reply")
+        if isinstance(record, str) and record:
+            await hook_ipc.send(writer, {"type": "done", "reply_written": True})
+        elif reply.get("count"):
             await hook_ipc.send(writer, {"type": "done"})
         return True
     # asyncio.TimeoutError: before Python 3.11, wait_for does not raise TimeoutError.
@@ -139,6 +155,12 @@ def main() -> None:
     invocation_num = payload.get("invocationNum") if isinstance(payload, dict) else None
     if not isinstance(invocation_num, int):
         invocation_num = None
+    initial_steps = None
+    if (
+        isinstance(payload, dict)
+        and payload.get("rootConversationId") == conversation_id
+    ):
+        initial_steps = payload.get("initialNumSteps")
     data_dir = os.environ.get("PLUGIN_DATA")
     agy_pid = os.getppid()
     written = False
@@ -159,7 +181,14 @@ def main() -> None:
             plugin_root = Path(os.environ.get("PLUGIN_ROOT") or PLUGIN_ROOT)
             wait = STARTING_CONNECT_SECONDS if starting else CONNECT_SECONDS
             written = asyncio.run(
-                claim(socket_path, conversation_id, plugin_root, wait, invocation_num)
+                claim(
+                    socket_path,
+                    conversation_id,
+                    plugin_root,
+                    wait,
+                    invocation_num,
+                    initial_steps,
+                )
             )
     if not written:
         _write({})

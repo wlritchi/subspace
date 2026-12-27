@@ -79,6 +79,28 @@ agy starts the first turn of `agy -i <prompt>` before the relay has listed its
 tools, so that turn has no subspace tools. The plugin tells the agent to end
 that turn if it needs them, and then starts a new turn, which has them.
 
+### Hyperspace request replies in agy
+
+Configure the [account webhook](server/README.md#hyperspace-request-replies)
+and set `SUBSPACE_HYPERSPACE_CLI` to the absolute path of the updated
+Hyperspace client in agy's environment on each lease host. Restart agy with
+the updated plugin at least once to register support for offline wakes.
+
+For an immediate reply, even an acknowledgement, the relay checks the ticket
+on the lease host before it uses `agentapi` to wake the conversation. This
+needs `request-delivery-check` on the client and server. The wake has no
+reply text. An active conversation can pick up the reply at the next model
+call. With no route or no check support, the reply waits for a hook or an
+explicit `catch_up` by the root conversation. A queued reply waits for the
+first model call of a turn and never causes a wake.
+
+The relay fetches the saved event at delivery. After injection it waits for
+the matching `PostInvocation`. For `catch_up` it requires a successful
+`PostToolUse` with the exact result. Missing or incompatible hooks leave
+delivery pending. If a receipt is lost, a reply can repeat. Check its event
+id and request history before repeating work. Delivery says nothing about
+who replied or what the agent did. No reply or DM grants tool approval.
+
 ## Codex CLI plugin
 
 The same directory is also a plugin for the Codex CLI
