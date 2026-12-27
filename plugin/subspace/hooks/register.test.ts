@@ -80,7 +80,7 @@ test("a batch is submitted into the running turn, then acked", async ($, on) => 
   await w.clock.settle();
 
   expect(w.submitted).toEqual([{ text: BATCH.text, wait: false }]);
-  expect(w.calls[0]?.path).toBe("/next?wait=25&session=sess-1");
+  expect(w.calls[0]?.path).toBe("/next?wait=25&session=sess-1&replies=1");
   expect(w.calls[0]?.socketPath).toBe("/run/user/1000/claude-notifications/5151.mod.sock");
   expect(w.calls[1]).toMatchObject({ method: "POST", path: "/ack", body: { batch: 7 } });
 });
@@ -190,4 +190,39 @@ test("no relay: the module tries again, less often each time", async ($, on) => 
   // A failed call checks the dir again: the relay can restart, and the dir
   // with it.
   expect(checks).toBe(3);
+});
+
+const REPLY = { id: "local-offer", count: 1, text: "Hyperspace recorded this request reply." };
+
+test("a channel session long polls for durable replies and reports acceptance", async ($, on) => {
+  const w = world(on, {
+    replies: [
+      { mode: "push", replies: true, session_id: "sess-1", batch: null },
+      { mode: "push", session_id: "sess-1", batch: REPLY },
+    ],
+  });
+  await $.session.start(START);
+  await w.clock.settle();
+  await w.clock.advance(1_000);
+  expect(w.submitted).toEqual([{ text: REPLY.text, wait: false }]);
+  expect(w.calls[2]).toMatchObject({ path: "/ack", body: { batch: REPLY.id } });
+});
+
+test("a reply from a poll of the earlier session is released", async ($, on) => {
+  const w = world(on, { replies: [{ mode: "mod", session_id: "other", batch: REPLY }] });
+  await $.session.start(START);
+  await w.clock.settle();
+  expect(w.submitted).toHaveLength(0);
+  expect(w.calls[1]).toMatchObject({ path: "/release", body: { batch: REPLY.id } });
+});
+
+test("a hook that rewrites a request reply cannot confirm it", async ($, on) => {
+  const w = world(on, {
+    replies: [{ mode: "mod", session_id: "sess-1", batch: REPLY }],
+    submit: () => ({ text: "changed" }),
+  });
+  await $.session.start(START);
+  await w.clock.settle();
+  expect(w.calls[1]).toMatchObject({ path: "/release", body: { batch: REPLY.id } });
+  expect(w.calls.some((c) => c.path === "/ack")).toBe(false);
 });
