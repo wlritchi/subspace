@@ -134,13 +134,13 @@ empty object is necessary: with no `hooks` key, Codex reads the Claude Code
 `hooks/hooks.json`. `codex-mcp.json` runs the relay with
 `"command": "uv"`, `"args": ["run", "-qs", "mcp/subspace-relay.py"]` and
 `"cwd": "."`, sets `SUBSPACE_HARNESS=codex` in `env`, and forwards
-`CODEX_HOME`, `XDG_CONFIG_HOME`, `SUBSPACE_WS_URL`, `SUBSPACE_TOKEN` and
-`SUBSPACE_RELAY_LOG` with `env_vars`. The relay gets the environment of the
-daemon, not of the TUI: the daemon keeps the environment that it started with.
-Thus the configuration files of the
-[relay config files spec](2026-12-11-relay-config-files.md) are the way to
-set up a remote server. The environment works only if it was set when the
-daemon started.
+`CODEX_HOME`, `XDG_CONFIG_HOME`, `SUBSPACE_WS_URL`, `SUBSPACE_TOKEN`,
+`SUBSPACE_RELAY_LOG` and `SUBSPACE_HYPERSPACE_CLI` with `env_vars`. The relay
+gets the environment of the daemon, not of the TUI: the daemon keeps the
+environment that it started with. Thus the configuration files of the [relay
+config files spec](2026-12-11-relay-config-files.md) are the way to set up a
+remote server. The environment works only if it was set when the daemon
+started.
 
 Install:
 

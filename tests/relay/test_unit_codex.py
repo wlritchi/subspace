@@ -316,6 +316,8 @@ def test_codex_manifests():
     server = config["mcpServers"][codex_daemon.SERVER_NAME]
     assert server["env"] == {"SUBSPACE_HARNESS": "codex"}
     assert server["cwd"] == "."
+    # Codex gives the relay this variable of the daemon only if it is listed.
+    assert "SUBSPACE_HYPERSPACE_CLI" in server["env_vars"]
     assert "${" not in json.dumps(server)  # Codex does not expand variables
     assert (PLUGIN / server["args"][-1]).is_file()
     assert os.access(PLUGIN / "bin" / "subspace-codex-setup", os.X_OK)

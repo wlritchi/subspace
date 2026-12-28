@@ -12,7 +12,8 @@
         "XDG_CONFIG_HOME",
         "SUBSPACE_WS_URL",
         "SUBSPACE_TOKEN",
-        "SUBSPACE_RELAY_LOG"
+        "SUBSPACE_RELAY_LOG",
+        "SUBSPACE_HYPERSPACE_CLI"
       ]
     }
   }
