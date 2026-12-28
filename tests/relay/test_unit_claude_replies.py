@@ -185,6 +185,26 @@ def test_resume_drops_old_offers(client):
     anyio.run(scenario)
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("~/.local/bin/hyperspace", "/home/sample/.local/bin/hyperspace"),
+        ("/opt/bin/hyperspace", "/opt/bin/hyperspace"),
+        ("", ""),
+        ("~", ""),
+        ("~root/hyperspace", ""),
+        ("bin/~/hyperspace", ""),
+        ("./hyperspace", ""),
+        ("hyperspace", ""),
+        ("$HOME/hyperspace", ""),
+    ],
+)
+def test_command_path(monkeypatch, value, expected):
+    monkeypatch.setenv("HOME", "/home/sample")
+    monkeypatch.setenv("SUBSPACE_HYPERSPACE_CLI", value)
+    assert request_replies.command() == expected
+
+
 def test_skew_and_wrong_route(client, monkeypatch):
     c = client
 

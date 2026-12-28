@@ -277,10 +277,11 @@ This maps one Subspace account to the account of the Hyperspace credential.
 Do not share that credential between Subspace accounts. A handle webhook
 overrides the account webhook and disables this route for its holder.
 
-Set `SUBSPACE_HYPERSPACE_CLI` to the absolute path of the updated
-`hyperspace` executable in the environment of Claude Code or the Codex
-daemon. Configure the client on each host with that host's own read and
-append credential.
+Set `SUBSPACE_HYPERSPACE_CLI` to the path of the updated `hyperspace`
+executable in the environment of Claude Code or the Codex daemon. The path
+must be absolute or start with `~/`, which is the home directory of the user
+that runs the relay. A relay ignores other values. Configure the client on
+each host with that host's own read and append credential.
 The root relay registers `request_replies: true` with its session id and
 harness. Start the session with the updated relay at least once before
 relying on offline wakes. Old servers and relays leave replies pending.

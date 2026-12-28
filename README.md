@@ -52,9 +52,11 @@ plugin's `server_url` and `token` options, or write the configuration files
 
 To receive saved answers, action completions and acknowledgements, configure
 [request delivery](server/README.md#hyperspace-request-replies). Set
-`SUBSPACE_HYPERSPACE_CLI` to the absolute path of the updated Hyperspace CLI
-in Claude Code's environment on every host. Start each session with the new
-relay once before relying on stopped-session wakes.
+`SUBSPACE_HYPERSPACE_CLI` to the path of the updated Hyperspace CLI in Claude
+Code's environment on every host. The path must be absolute or start with
+`~/`, so hosts with different home directories can share one settings file.
+Start each session with the new relay once before relying on stopped-session
+wakes.
 
 The relay prefers the hooks module for immediate replies, even when ordinary
 updates use a channel. An acknowledgement alone can start a turn or enter one
@@ -105,9 +107,10 @@ that turn if it needs them, and then starts a new turn, which has them.
 ### Hyperspace request replies in agy
 
 Configure the [account webhook](server/README.md#hyperspace-request-replies)
-and set `SUBSPACE_HYPERSPACE_CLI` to the absolute path of the updated
-Hyperspace client in agy's environment on each lease host. Restart agy with
-the updated plugin at least once to register support for offline wakes.
+and set `SUBSPACE_HYPERSPACE_CLI` to the path of the updated Hyperspace
+client, absolute or starting with `~/`, in agy's environment on each lease
+host. Restart agy with the updated plugin at least once to register support
+for offline wakes.
 
 For an immediate reply, even an acknowledgement, the relay checks the ticket
 on the lease host before it uses `agentapi` to wake the conversation. This

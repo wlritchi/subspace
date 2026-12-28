@@ -9,6 +9,10 @@ import anyio
 
 def command() -> str:
     path = os.environ.get("SUBSPACE_HYPERSPACE_CLI", "")
+    # Claude Code settings do not expand variables. "~/" lets hosts with
+    # different home directories share one value.
+    if path.startswith("~/"):
+        path = os.path.expanduser(path)
     return path if os.path.isabs(path) else ""
 
 
